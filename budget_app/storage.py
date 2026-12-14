@@ -14,10 +14,12 @@ tags 처럼 목록인 값이나 쉼표가 섞인 메모도 그대로 담긴다.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,62 @@ from .models import Budget, RecurringRule, Transaction
 
 DEFAULT_DATA_DIR = Path("./data")
 DEFAULT_CATEGORIES: tuple[str, ...] = ("food", "transport", "rent", "etc")
+LOCK_FILENAME = ".lock"
+
+try:
+    import fcntl  # Unix 계열에만 있다 (macOS, Linux)
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
+
+# ------------------------------------------------------------- 동시 실행 보호
+
+
+@contextmanager
+def data_lock(data_dir: Path) -> Iterator[None]:
+    """저장 폴더에 쓰는 동안 다른 프로세스를 기다리게 한다.
+
+    왜 필요한가. 수정·삭제는 파일을 통째로 다시 쓰는데, '다 읽고 교체하기 직전'의
+    짧은 틈에 다른 프로세스가 한 줄을 덧붙이면 그 줄은 새 파일에 없다. 교체되는
+    순간 사라진다. os.replace 가 원자적인 건 '반쯤 쓰인 파일이 안 남는다'는 뜻이지,
+    '그 사이에 끼어든 변경을 지켜 준다'는 뜻이 아니다.
+
+    그래서 쓰기 작업 전체를 락으로 줄 세운다. flock 은 프로세스가 죽으면 OS 가
+    알아서 풀어 주기 때문에, 락 파일만 남고 아무도 못 쓰게 되는 일이 없다.
+    읽기는 락을 잡지 않는다 - 교체가 원자적이라 읽는 쪽은 '옛 파일' 아니면
+    '새 파일' 하나를 보게 된다.
+    """
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / LOCK_FILENAME
+
+    if fcntl is None:  # pragma: no cover - Windows
+        log.warning("이 환경에서는 파일 락을 쓸 수 없습니다. 한 번에 하나씩 실행하세요.")
+        yield
+        return
+
+    with lock_path.open("w") as fp:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)  # 먼저 잡은 쪽이 끝날 때까지 기다린다
+        try:
+            yield
+        finally:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+
+
+def with_data_lock(func: Callable[..., Any]) -> Callable[..., Any]:
+    """저장 폴더 락을 잡고 실행한다. self.data_dir 을 가진 메서드에 붙인다.
+
+    락을 잡는 건 겉으로 드러난 쓰기 메서드뿐이다. 그 안에서 부르는
+    append_jsonl / write_jsonl_atomic 에는 붙이지 않는다 - 같은 프로세스가
+    락을 두 번 잡으려 들면 자기 자신을 기다리다 멈춘다.
+    """
+
+    @functools.wraps(func)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with data_lock(self.data_dir):
+            return func(self, *args, **kwargs)
+
+    return wrapper
+
 
 
 # ------------------------------------------------------------- JSONL 입출력
@@ -161,6 +219,7 @@ class CategoryStore:
     def exists(self, name: str) -> bool:
         return name in self.list()
 
+    @with_data_lock
     def add(self, name: str) -> str:
         """새 카테고리 등록. 이미 있으면 오류."""
         clean = self._validate(name)
@@ -172,6 +231,7 @@ class CategoryStore:
         append_jsonl(self.path, {"name": clean})
         return clean
 
+    @with_data_lock
     def remove(self, name: str) -> None:
         """카테고리 삭제. 사용 중인지 검사하는 건 서비스 계층 몫이다."""
         names = self.list()
@@ -244,12 +304,14 @@ class TransactionRepository:
                 return format_tx_id(number + 1)
         return format_tx_id(1)
 
+    @with_data_lock
     @log_call
     def add(self, tx: Transaction) -> Transaction:
         """거래 한 건 추가. 파일 끝에 한 줄 덧붙인다."""
         append_jsonl(self.path, tx.to_dict())
         return tx
 
+    @with_data_lock
     @timed
     @log_call
     def add_many(self, transactions: Iterable[Transaction]) -> int:
@@ -293,6 +355,7 @@ class TransactionRepository:
         """해당 카테고리를 쓰는 거래 건수 (카테고리 삭제 전 확인용)."""
         return sum(1 for tx in self.iter_all() if tx.category == category)
 
+    @with_data_lock
     @timed
     @log_call
     def rename_category(self, old: str, new: str) -> int:
@@ -314,6 +377,7 @@ class TransactionRepository:
         write_jsonl_atomic(self.path, rewritten())
         return changed
 
+    @with_data_lock
     @timed
     @log_call
     def replace(self, tx_id: str, updated: Transaction) -> None:
@@ -337,6 +401,7 @@ class TransactionRepository:
             ),
         )
 
+    @with_data_lock
     @timed
     @log_call
     def delete(self, tx_id: str) -> None:
@@ -378,6 +443,7 @@ class BudgetStore:
         self.path.touch()
         return True
 
+    @with_data_lock
     @log_call
     def set(self, month: str, amount: int) -> None:
         """그 달 예산을 저장한다. 이미 있으면 새 금액으로 바꾼다.
@@ -477,11 +543,13 @@ class RecurringStore:
         ]
         return format_rule_id(max(numbers, default=0) + 1)
 
+    @with_data_lock
     @log_call
     def add(self, rule: RecurringRule) -> RecurringRule:
         append_jsonl(self.path, rule.to_dict())
         return rule
 
+    @with_data_lock
     @log_call
     def remove(self, rule_id: str) -> None:
         rules = self.list()
