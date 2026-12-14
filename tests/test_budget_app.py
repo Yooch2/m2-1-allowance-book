@@ -9,9 +9,13 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -21,7 +25,8 @@ from budget_app import cli, models, storage  # noqa: E402
 from budget_app.errors import NotFoundError, ValidationError  # noqa: E402
 from budget_app.formatting import display_width, pad, render_transactions  # noqa: E402
 from budget_app.models import Transaction  # noqa: E402
-from budget_app.services import SearchFilter  # noqa: E402
+from budget_app.services import SearchFilter, TransactionService  # noqa: E402
+from budget_app.storage import CategoryStore, TransactionRepository, data_lock  # noqa: E402
 
 
 class ValidationTest(unittest.TestCase):
@@ -293,6 +298,91 @@ class RecurringTest(AppTestCase):
         self.app.recurring_service.add(day=5, type="expense", category="rent", amount=500000)
         self.app.recurring_service.apply("2024-04")
         self.assertEqual(len(self.app.recurring_service.apply("2024-05").created), 1)
+
+
+class ConcurrencyTest(AppTestCase):
+    """동시에 두 군데서 쓸 때 데이터가 깨지지 않는지.
+
+    락을 넣기 전에는 둘 다 실패했다.
+    같은 id 가 두 번 나오고, 재작성 도중에 추가한 줄이 사라졌다.
+    """
+
+    def test_동시에_추가해도_id가_겹치지_않는다(self) -> None:
+        def add_one(i: int) -> str:
+            # 저장소 객체를 따로 만들어 서로 다른 실행인 것처럼 흉내 낸다
+            service = TransactionService(
+                TransactionRepository(self.dir), CategoryStore(self.dir)
+            )
+            return service.create(
+                date="2024-01-01", type="expense", category="food", amount=100 + i
+            ).id
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            ids = list(pool.map(add_one, range(24)))
+
+        self.assertEqual(len(ids), 24)
+        self.assertEqual(len(set(ids)), 24, f"id 가 겹쳤다: {sorted(ids)}")
+        self.assertEqual(sum(1 for _ in self.app.repo.iter_all()), 24)
+
+    def test_락을_잡은_쪽이_끝날_때까지_기다린다(self) -> None:
+        order: list[str] = []
+
+        def slow() -> None:
+            with data_lock(self.dir):
+                order.append("A 잡음")
+                time.sleep(0.2)
+                order.append("A 놓음")
+
+        def fast() -> None:
+            time.sleep(0.05)  # A 가 먼저 잡게 둔다
+            order.append("B 시도")
+            with data_lock(self.dir):
+                order.append("B 들어옴")
+
+        threads = [threading.Thread(target=slow), threading.Thread(target=fast)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(order, ["A 잡음", "B 시도", "A 놓음", "B 들어옴"])
+
+    def test_재작성_도중에_추가한_줄이_사라지지_않는다(self) -> None:
+        """os.replace 직전의 틈을 벌려서 최악의 타이밍을 만든다."""
+        for i in range(30):
+            self.add("2024-01-01", "expense", "food", 100 + i)
+
+        real_replace = os.replace
+        gap_open = threading.Event()
+
+        def slow_replace(src, dst):  # type: ignore[no-untyped-def]
+            gap_open.set()  # "다 읽었고 교체만 남았다"
+            time.sleep(0.2)  # 현실에선 수 ms. 여기선 확실히 벌린다
+            return real_replace(src, dst)
+
+        def deleter() -> None:
+            self.app.transactions.delete("TX-000015")
+
+        def adder() -> None:
+            gap_open.wait(timeout=5)  # 바로 그 틈을 노린다
+            TransactionService(
+                TransactionRepository(self.dir), CategoryStore(self.dir)
+            ).create(date="2024-02-02", type="expense", category="food", amount=99999,
+                     memo="틈에 끼어든 내역")
+
+        storage.os.replace = slow_replace  # type: ignore[attr-defined]
+        try:
+            threads = [threading.Thread(target=deleter), threading.Thread(target=adder)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            storage.os.replace = real_replace  # type: ignore[attr-defined]
+
+        memos = [tx.memo for tx in self.app.repo.iter_all()]
+        self.assertIn("틈에 끼어든 내역", memos, "재작성 도중에 추가한 줄이 사라졌다")
+        self.assertEqual(len(memos), 30, "삭제 1건 + 추가 1건이면 건수가 그대로여야 한다")
 
 
 class FormattingTest(unittest.TestCase):
