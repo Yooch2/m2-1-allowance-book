@@ -95,7 +95,7 @@ class TransactionService:
         같은 규칙을 통과한다.
         """
         tx = Transaction(
-            id=self.repo.next_id(),
+            id="",  # 실제 id 는 저장소가 락을 잡은 뒤 매긴다 (동시 추가 대비)
             date=parse_date(date),
             type=parse_type(type),
             category=self._require_category(category),

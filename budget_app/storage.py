@@ -307,7 +307,13 @@ class TransactionRepository:
     @with_data_lock
     @log_call
     def add(self, tx: Transaction) -> Transaction:
-        """거래 한 건 추가. 파일 끝에 한 줄 덧붙인다."""
+        """거래 한 건 추가. 파일 끝에 한 줄 덧붙인다.
+
+        id 는 바깥에서 받지 않고 **락을 잡은 뒤 여기서** 매긴다.
+        '번호를 읽고 → 그 번호로 쓴다' 사이에 다른 프로세스가 끼어들면
+        같은 id 가 두 번 나오기 때문이다. 두 동작을 한 락 안에 묶어야 한다.
+        """
+        tx.id = self.next_id()
         append_jsonl(self.path, tx.to_dict())
         return tx
 
