@@ -22,7 +22,7 @@ from typing import Any
 
 from .decorators import log, log_call, timed
 from .errors import AppError, NotFoundError, ValidationError
-from .models import Transaction
+from .models import Budget, Transaction
 
 DEFAULT_DATA_DIR = Path("./data")
 DEFAULT_CATEGORIES: tuple[str, ...] = ("food", "transport", "rent", "etc")
@@ -334,3 +334,50 @@ class TransactionRepository:
         없는 id 로 파일을 통째로 다시 쓰는 헛수고를 막는다.
         """
         return any(str(row.get("id")) == tx_id for row in iter_jsonl_reverse(self.path))
+
+
+# ------------------------------------------------------------- 예산
+
+
+class BudgetStore:
+    """월 예산 저장소. data/budgets.jsonl 담당."""
+
+    FILENAME = "budgets.jsonl"
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir
+        self.path = data_dir / self.FILENAME
+
+    def ensure_initialized(self) -> bool:
+        if self.path.exists():
+            return False
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.touch()
+        return True
+
+    @log_call
+    def set(self, month: str, amount: int) -> None:
+        """그 달 예산을 저장한다. 이미 있으면 새 금액으로 바꾼다.
+
+        한 달에 예산은 하나뿐이어야 하므로 덧붙이기가 아니라 전체 재작성이다.
+        """
+        budgets = {b.month: b.amount for b in self.list()}
+        budgets[month] = amount
+        write_jsonl_atomic(
+            self.path,
+            (
+                Budget(month=m, amount=a).to_dict()
+                for m, a in sorted(budgets.items())
+            ),
+        )
+
+    def get(self, month: str) -> Budget | None:
+        """그 달 예산. 설정한 적 없으면 None."""
+        for budget in self.list():
+            if budget.month == month:
+                return budget
+        return None
+
+    def list(self) -> list[Budget]:
+        """저장된 예산 전부. 보통 열두어 줄이라 목록으로 받아도 부담이 없다."""
+        return [Budget.from_dict(row) for row in iter_jsonl(self.path) if "month" in row]
