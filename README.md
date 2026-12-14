@@ -34,6 +34,68 @@ python -m budget_app export --help
 
 옵션 표기는 전부 `--` 로 통일했다.
 
+## 빠른 시작 (5분)
+
+처음부터 끝까지 한 번 돌려 보는 흐름이다. 그대로 따라 치면 된다.
+
+```bash
+# 1. 거래를 넣는다 (대화형)
+$ python -m budget_app add
+[안내] 저장 파일을 새로 만들었습니다: transactions.jsonl, categories.jsonl (기본 카테고리 생성), budgets.jsonl, recurring.jsonl
+[안내] 등록된 카테고리: food, transport, rent, etc
+날짜(YYYY-MM-DD): 2024-01-15
+타입(income/expense): expense
+카테고리: food
+금액(양수): 15000
+메모(선택): 점심
+태그(쉼표로 구분, 없으면 엔터): meal
+[저장 완료] id=TX-000001
+
+# 2. 확인한다
+$ python -m budget_app list --limit 5
+
+# 3. 예산을 걸고 요약을 본다
+$ python -m budget_app budget set --month 2024-01 --amount 10000
+$ python -m budget_app summary --month 2024-01
+총 지출: 15,000원
+예산: 10,000원 (사용률 150.0%)
+[경고] 예산을 5,000원 초과했습니다.
+
+# 4. 내보내고 다시 가져온다
+$ python -m budget_app export --out backup.csv --month 2024-01
+$ python -m budget_app import --from backup.csv
+
+# 5. 백업을 뜬다
+$ python -m budget_app backup
+```
+
+### 껐다 켜도 남아 있다
+
+파일에 쓰기 때문에 프로그램을 끝내도 데이터가 그대로다. 직접 확인하는 방법:
+
+```bash
+$ python -m budget_app add          # 거래 하나 넣고
+[저장 완료] id=TX-000001
+
+$ python -m budget_app list         # 끝났다가 다시 실행해도
+TX-000001 | 2024-01-15 | expense | food |  15,000원 | 점심 #meal
+(1건)
+
+$ cat data/transactions.jsonl       # 파일에 실제로 들어 있다
+{"id": "TX-000001", "date": "2024-01-15", ...}
+
+$ python -m budget_app budget set --month 2024-01 --amount 500000
+$ cat data/budgets.jsonl
+{"month": "2024-01", "amount": 500000}
+```
+
+터미널을 닫았다 열어도, 컴퓨터를 껐다 켜도 같다. 저장 폴더(`./data`)만 그대로 있으면 된다.
+다른 폴더에 따로 쓰고 싶으면 `--data-dir` 로 바꾼다 — 가계부를 두 개 쓰는 것과 같아진다.
+
+```bash
+$ python -m budget_app --data-dir ./용돈2024 list
+```
+
 ## 왜 JSONL 인가
 
 미션은 JSONL 과 CSV 중 하나를 고르라고 했다. 둘을 비교해 보고 **저장은 JSONL,
@@ -348,6 +410,37 @@ $ python -m budget_app backup
 [안내] 되돌리려면 이 폴더의 파일을 저장 폴더로 덮어쓰면 됩니다.
 ```
 
+타임스탬프는 **폴더 이름**에 붙는다. 한 시점의 파일 4개가 한 폴더에 모이기 때문에
+되돌릴 때 폴더째 복사하면 된다.
+
+**실제로 되돌려 보기**
+
+```bash
+$ python -m budget_app backup
+[완료] 백업 4개 파일 -> data/backups/20261214-230147
+
+$ python -m budget_app delete --id TX-000001      # 실수로 지웠다 치고
+[삭제 완료] id=TX-000001
+
+$ python -m budget_app list
+[안내] 조건에 맞는 거래가 없습니다.
+
+$ cp data/backups/20261214-230147/*.jsonl data/   # 되돌린다
+$ python -m budget_app list
+TX-000001 | 2024-01-10 | expense | food |  15,000원 | 중요한내역
+(1건)
+```
+
+거래만 되돌리고 싶으면 그 파일 하나만 복사하면 된다.
+
+```bash
+$ cp data/backups/20261214-230147/transactions.jsonl data/
+```
+
+`restore` 명령은 **만들지 않았다.** 복사 한 줄이면 되는데 명령을 늘리면,
+"어느 시점으로 되돌릴지" 고르는 화면까지 붙어야 해서 범위를 넘는다고 봤다.
+`update`/`delete` 전에 `backup` 을 한 번 뜨는 습관이면 충분하다.
+
 월급·월세처럼 매달 같은 날 같은 금액이 오가는 내역은 규칙으로 등록해 두고 달마다 한 번에 넣는다.
 
 ```
@@ -434,6 +527,51 @@ budget_app/
 
 호출 방향은 한쪽이다. `cli → services → storage → models`. 아래쪽은 위쪽을 모른다.
 그래서 `storage` 는 화면을 전혀 건드리지 않고, `models` 는 파일이 어디 있는지도 모른다.
+
+**`add` 명령 하나가 지나가는 길**
+
+```
+사용자 입력
+   │
+   ├─ cli.cmd_add()              날짜·금액을 input() 으로 받는다
+   │     ↓                       틀리면 그 항목만 다시 묻는다
+   │  models.parse_date()        "2024-13-40" → ValidationError
+   │     ↓
+   ├─ services.TransactionService.create()
+   │     ↓                       카테고리가 등록돼 있나? (업무 규칙)
+   │  storage.CategoryStore.list()
+   │     ↓
+   ├─ storage.TransactionRepository.next_id()
+   │     ↓                       마지막 줄 하나만 읽어 번호를 센다
+   │  storage.append_jsonl()     파일 끝에 한 줄 덧붙인다
+   │     ↓
+   └─ cli: "[저장 완료] id=TX-000001"
+```
+
+**`delete` 는 한 군데가 더 있다**
+
+```
+cli.cmd_delete()
+   ↓  repo.get(id)              없으면 NotFoundError → [오류] + 종료 코드 1
+services.delete()
+   ↓
+storage.delete()                 ① _exists() 로 먼저 확인 (헛수고 방지)
+   ↓                             ② 그 줄만 빼고 임시 파일에 다시 쓰기
+storage.write_jsonl_atomic()     ③ os.replace 로 교체
+```
+
+**계층을 나눈 게 말뿐이 아니라는 증거**
+
+```bash
+$ grep -c "print(" budget_app/storage.py      # 0 — 저장소는 화면을 모른다
+$ grep -c "open(" budget_app/models.py        # 0 — 모델은 파일을 모른다
+$ grep -c "input(" budget_app/services.py     # 0 — 서비스는 사용자를 모른다
+```
+
+`TransactionService` 와 `CategoryService` 를 나눈 기준도 같다.
+거래를 넣고 빼는 규칙은 `TransactionService` 에, "쓰고 있는 카테고리는 함부로 못 지운다"는
+규칙은 `CategoryService` 에 있다. 후자는 **카테고리 파일과 거래 파일을 둘 다 봐야**
+판단할 수 있어서, 저장소 어느 한쪽에도 넣을 수 없었다.
 
 주요 클래스
 
