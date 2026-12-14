@@ -1,0 +1,396 @@
+# 용돈 기입장 (budget_app)
+
+터미널에서 쓰는 가계부. 수입과 지출을 기록하고, 월별로 요약하고, 예산을 넘겼는지 알려준다.
+
+표준 라이브러리만 썼다. `pip install` 할 게 없다.
+
+- Python 3.10 이상
+- 저장 포맷: **JSONL** (한 줄에 레코드 하나)
+- 주고받는 포맷: **CSV** (import/export)
+
+## 실행 방법
+
+```bash
+git clone https://github.com/Yooch2/m2-1-allowance-book.git
+cd m2-1-allowance-book
+python -m budget_app --help
+```
+
+설치 과정은 없다. 받아서 바로 실행하면 된다.
+
+모든 명령에 `--help` 를 붙이면 쓰는 법이 나온다.
+
+```bash
+python -m budget_app add --help
+python -m budget_app export --help
+```
+
+### 공통 옵션
+
+| 옵션 | 설명 |
+| --- | --- |
+| `--data-dir <경로>` | 저장 폴더를 바꾼다 (기본 `./data`) |
+| `--verbose` | 실행 로그와 소요 시간을 stderr 로 출력한다 |
+
+옵션 표기는 전부 `--` 로 통일했다.
+
+## 저장 파일
+
+첫 실행 때 저장 폴더와 파일이 자동으로 만들어진다. 어디에 만들었는지 안내 문구로 알려준다.
+
+```
+data/
+├── transactions.jsonl   거래 내역
+├── categories.jsonl     카테고리 목록
+├── budgets.jsonl        월 예산
+├── recurring.jsonl      반복 내역 규칙
+└── backups/             backup 명령으로 만든 사본
+    └── 20261214-225037/
+```
+
+JSONL 은 한 줄이 JSON 하나다. 실제로 들어가는 모양:
+
+```jsonl
+{"id": "TX-000001", "date": "2024-01-15", "type": "expense", "category": "food", "amount": 15000, "memo": "점심", "tags": ["meal"]}
+{"month": "2024-01", "amount": 500000}
+{"name": "food"}
+```
+
+**카테고리 파일이 없을 때**는 기본 카테고리 `food`, `transport`, `rent`, `etc` 를 자동으로 만든다
+(미션의 안 A). 처음 쓰는 사람이 `add` 부터 막히지 않게 하려고 이렇게 했다.
+
+## 명령
+
+| 명령 | 입력 방식 | 하는 일 |
+| --- | --- | --- |
+| `add` | 대화형 | 거래 추가 |
+| `list` | 옵션 | 최신순 목록 |
+| `search` | 옵션 | 조건 검색 |
+| `summary` | 옵션 | 월별 요약 + 예산 사용률 |
+| `update` | **옵션** | 거래 수정 |
+| `delete` | 옵션 | 거래 삭제 |
+| `budget set/list` | 옵션 | 월 예산 설정/조회 |
+| `category add/list/remove` | 대화형 (list 는 즉시 출력) | 카테고리 관리 |
+| `export` | 옵션 | 조건에 맞는 거래를 CSV 로 |
+| `import` | 옵션 | CSV 를 거래로 |
+| `backup` | — | 저장 파일 사본 만들기 |
+| `recurring add/list/remove/apply` | add·remove 는 대화형, apply 는 옵션 | 반복 내역 |
+
+> **`update` 는 옵션 기반으로 고정했다.** 미션에서 둘 중 하나를 골라 문서에 못 박으라고 해서
+> 옵션 방식을 택했다. 한 줄로 끝나고, 무엇을 무엇으로 바꿨는지 명령 자체에 남는다.
+
+### add — 거래 추가 (대화형)
+
+```
+$ python -m budget_app add
+[안내] 등록된 카테고리: food, transport, rent, etc
+날짜(YYYY-MM-DD): 2024-01-15
+타입(income/expense): expense
+카테고리: food
+금액(양수): 15000
+메모(선택): 점심
+태그(쉼표로 구분, 없으면 엔터): meal
+[저장 완료] id=TX-000001
+```
+
+잘못 입력하면 그 항목만 다시 묻는다.
+
+```
+날짜(YYYY-MM-DD): 2024-13-40
+[오류] 날짜 형식이 올바르지 않습니다 (YYYY-MM-DD).
+[힌트] 예: 2024-01-15 / 달력에 없는 날짜입니다 (입력값: 2024-13-40)
+날짜(YYYY-MM-DD):
+```
+
+### list / search — 조회
+
+```
+$ python -m budget_app list --limit 3
+ID        | 날짜       | 타입    | 카테고리     |           금액 | 메모
+----------+------------+---------+--------------+----------------+-----
+TX-000006 | 2024-02-03 | expense | food         |        8,000원 | 국밥 #meal
+TX-000005 | 2024-01-25 | expense | food         |       30,000원 | 치킨 #meal
+TX-000004 | 2024-01-20 | expense | transport    |       20,000원 | 지하철 충전
+(3건)
+```
+
+```bash
+python -m budget_app search --from 2024-01-01 --to 2024-01-31
+python -m budget_app search --category food --type expense
+python -m budget_app search --q 점심            # 메모에 들어간 말로 찾기
+python -m budget_app search --tag meal          # 태그로 찾기
+python -m budget_app search --type expense --limit 5
+```
+
+`list` 와 `search` 는 파일을 통째로 읽지 않는다. 뒤에서부터 한 줄씩 읽어 내려오기 때문에
+`--limit 3` 이면 파일 끝부분만 읽고 끝난다. 여기서 **최신순은 '최근에 등록한 순'**(파일에 쓴 역순)
+이지 날짜순 정렬이 아니다. 날짜순으로 보고 싶으면 `search --from/--to` 로 기간을 좁히면 된다.
+
+### summary — 월별 요약
+
+```
+$ python -m budget_app budget set --month 2024-01 --amount 500000
+[저장 완료] 2024-01 예산 500,000원
+
+$ python -m budget_app summary --month 2024-01 --top 3
+[2024-01] 월별 요약
+총 수입: 3,000,000원
+총 지출: 215,000원
+잔액: 2,785,000원
+예산: 500,000원 (사용률 43.0%)
+지출 TOP 3
+1) rent              150,000원
+2) food               45,000원
+3) transport          20,000원
+```
+
+예산을 넘기면 경고가 붙는다.
+
+```
+예산: 100,000원 (사용률 215.0%)
+[경고] 예산을 115,000원 초과했습니다.
+```
+
+거래가 없는 달은 이렇게 나온다.
+
+```
+$ python -m budget_app summary --month 2023-12
+[2023-12] 월별 요약
+[안내] 데이터 없음 - 이 달에 등록된 거래가 없습니다.
+```
+
+### update / delete — 수정과 삭제
+
+```
+$ python -m budget_app update --id TX-000005 --amount 32000 --memo "치킨 두마리"
+[수정 완료] id=TX-000005
+  변경 전: TX-000005 | 2024-01-25 | expense | food         |       30,000원 | 치킨 #meal
+  변경 후: TX-000005 | 2024-01-25 | expense | food         |       32,000원 | 치킨 두마리 #meal
+
+$ python -m budget_app delete --id TX-000001
+[삭제 완료] id=TX-000001
+  삭제한 내역: TX-000001 | 2024-01-15 | expense | food         |       15,000원 | 점심 #meal
+
+$ python -m budget_app delete --id TX-999999
+[오류] 없는 데이터입니다: id=TX-999999
+[힌트] list 명령으로 존재하는 id 를 먼저 확인하세요.
+```
+
+JSONL 은 줄 길이가 제각각이라 가운데 한 줄만 고쳐 쓸 수 없다. 그래서 수정·삭제는 전체를
+다시 쓴다. 다만 **임시 파일(`.tmp`)에 먼저 쓰고 `os.replace` 로 갈아 끼우기** 때문에,
+쓰는 도중에 프로그램이 죽어도 파일이 반만 남는 일은 없다. 예전 파일 아니면 새 파일만 남는다.
+
+### category — 카테고리 관리
+
+```
+$ python -m budget_app category add
+카테고리명: salary
+[저장 완료] category=salary
+
+$ python -m budget_app category list
+- food
+- transport
+- rent
+- etc
+- salary
+(5개)
+```
+
+쓰고 있는 카테고리를 지우려 하면 그냥 지우지 않고 옮길 곳을 묻는다.
+
+```
+$ python -m budget_app category remove
+삭제할 카테고리명: food
+[안내] 'food' 을(를) 쓰는 거래가 2건 있습니다.
+[안내] 옮길 카테고리를 입력하면 그쪽으로 바꾼 뒤 삭제합니다.
+옮길 카테고리(엔터를 누르면 삭제 취소): transport
+[삭제 완료] category=food
+[안내] 거래 2건을 'transport' 로 옮겼습니다.
+```
+
+엔터만 치면 아무것도 지우지 않고 끝난다.
+
+### import / export — CSV 주고받기
+
+```
+$ python -m budget_app export --out export.csv --month 2024-01
+[완료] export.csv (12 records)
+
+$ python -m budget_app import --from samples/import_sample.csv
+[완료] imported=4, skipped=0
+```
+
+`export` 는 기간 조건을 **하나 이상 반드시** 받는다. `--month YYYY-MM` 또는
+`--from`/`--to` 중 하나는 있어야 한다. `--category`, `--type` 으로 더 좁힐 수도 있다.
+
+`import` 는 한 줄이 잘못돼도 멈추지 않는다. 그 줄만 건너뛰고 이유를 알려준다.
+
+```
+$ python -m budget_app import --from samples/import_broken.csv
+[완료] imported=1, skipped=4
+  - 건너뜀 3번째 줄: 날짜 형식이 올바르지 않습니다 (YYYY-MM-DD).
+  - 건너뜀 4번째 줄: 등록되지 않은 카테고리입니다: 없는카테고리
+  - 건너뜀 5번째 줄: 금액은 0보다 커야 합니다 (입력값: -500).
+  - 건너뜀 6번째 줄: 타입은 income 또는 expense 여야 합니다 (입력값: 수입).
+```
+
+#### CSV 스키마
+
+UTF-8, 헤더 포함. 컬럼 순서도 이대로다.
+
+| column | 필수 | 설명 |
+| --- | --- | --- |
+| `date` | Y | `YYYY-MM-DD` |
+| `type` | Y | `income` / `expense` |
+| `category` | Y | 등록된 카테고리여야 한다. 아니면 그 줄은 건너뛴다 |
+| `amount` | Y | 양수 정수 |
+| `memo` | N | 문자열 |
+| `tags` | N | 쉼표(`,`)로 구분한 문자열 |
+
+```csv
+date,type,category,amount,memo,tags
+2024-03-02,income,salary,2500000,3월 월급,fixed
+2024-03-03,expense,food,12000,김치찌개,"meal,lunch"
+2024-03-07,expense,food,4500,"커피, 디저트",cafe
+```
+
+`tags` 안의 쉼표나 메모 안의 쉼표는 큰따옴표로 감싸면 된다. `csv` 모듈이 알아서 처리한다.
+export 한 파일을 그대로 import 해도 값이 그대로 돌아온다 (테스트로 확인).
+
+샘플 파일은 `samples/` 에 있다.
+
+- `samples/import_sample.csv` — 정상 4건
+- `samples/import_broken.csv` — 일부러 틀린 줄을 섞어 둔 것
+
+### backup / recurring — 보너스 기능
+
+```
+$ python -m budget_app backup
+[완료] 백업 4개 파일 -> data/backups/20261214-225037
+  - budgets.jsonl
+  - categories.jsonl
+  - recurring.jsonl
+  - transactions.jsonl
+[안내] 되돌리려면 이 폴더의 파일을 저장 폴더로 덮어쓰면 됩니다.
+```
+
+월급·월세처럼 매달 같은 날 같은 금액이 오가는 내역은 규칙으로 등록해 두고 달마다 한 번에 넣는다.
+
+```
+$ python -m budget_app recurring add
+매달 며칠(1~28): 25
+타입(income/expense): income
+카테고리: salary
+금액(양수): 2500000
+메모(선택): 월급
+태그(쉼표로 구분, 없으면 엔터): fixed
+[저장 완료] id=RC-001 (매달 25일)
+
+$ python -m budget_app recurring apply --month 2024-04
+[완료] created=1, skipped=0
+  + TX-000017 | 2024-04-25 | income  | salary       |    2,500,000원 | 월급 #fixed #RC-001
+```
+
+같은 달에 두 번 적용해도 거래가 중복되지 않는다. 만들어진 거래에 규칙 id(`RC-001`)를
+태그로 달아 두고, 적용 전에 그 달 거래의 태그를 확인하기 때문이다.
+
+```
+$ python -m budget_app recurring apply --month 2024-04
+[완료] created=0, skipped=1
+  - 건너뜀 RC-001: 이 달에 이미 적용돼 있습니다
+```
+
+일자를 1~28 로 제한한 건 2월에도 있는 날짜만 쓰려고 그랬다. 31일로 규칙을 만들면
+2월에 적용할 수 없다.
+
+## 오류 처리와 종료 코드
+
+스택트레이스는 띄우지 않는다. 원인과 해결 힌트만 보여준다.
+
+```
+[오류] 금액은 0보다 커야 합니다 (입력값: -500).
+[힌트] 지출도 양수로 적고, 수입/지출은 type 으로 구분합니다.
+```
+
+| 상황 | 종료 코드 |
+| --- | --- |
+| 정상 | `0` |
+| 오류 (잘못된 입력, 없는 데이터, 파일 문제) | `1` |
+| 명령어·옵션 자체가 틀림 (argparse) | `2` |
+
+```bash
+python -m budget_app delete --id TX-999999; echo $?   # 1
+```
+
+무슨 일이 있었는지 자세히 보려면 `--verbose` 를 붙인다. 데코레이터가 남긴 함수 호출 로그와
+소요 시간이 stderr 로 나온다.
+
+## 코드 구조
+
+한 파일에 몰아넣지 않고 책임별로 나눴다.
+
+```
+budget_app/
+├── __main__.py     python -m budget_app 진입점 (종료 코드 반환)
+├── cli.py          명령 해석(argparse)과 대화형 입력
+├── services.py     업무 규칙 - 검증·검색·요약·CSV·반복 내역
+├── storage.py      파일 입출력 - JSONL 읽기/쓰기, 원자적 교체, 백업
+├── models.py       데이터 구조(dataclass)와 입력 검증 함수
+├── formatting.py   콘솔 출력 포맷 (한글 폭 계산해서 열 맞추기)
+├── decorators.py   공통 관심사 - 예외/로그/시간 측정
+└── errors.py       사용자에게 보여줄 오류 타입과 종료 코드
+```
+
+호출 방향은 한쪽이다. `cli → services → storage → models`. 아래쪽은 위쪽을 모른다.
+그래서 `storage` 는 화면을 전혀 건드리지 않고, `models` 는 파일이 어디 있는지도 모른다.
+
+주요 클래스
+
+| 클래스 | 하는 일 |
+| --- | --- |
+| `Transaction`, `Budget`, `RecurringRule` | 데이터 구조 (`dataclass`) |
+| `TransactionRepository` | 거래 파일 읽기/쓰기 |
+| `CategoryStore`, `BudgetStore`, `RecurringStore` | 각 파일 담당 |
+| `TransactionService` | 거래 추가·수정·삭제·검색 규칙 |
+| `BudgetService` | 월별 집계와 예산 판정 |
+| `CategoryService` | 카테고리 삭제 정책 |
+| `CsvService` | CSV 변환 |
+| `RecurringService` | 반복 규칙 적용 |
+
+### 제너레이터를 쓴 곳
+
+`iter_jsonl` / `iter_jsonl_reverse` 가 `yield` 로 한 줄씩 넘긴다. 받는 쪽이 한 건을
+다 쓸 때까지 다음 줄은 읽지도 않기 때문에, 파일이 몇만 줄이어도 메모리에는 한 줄만 올라온다.
+
+`search` 는 그 위에 제너레이터 식으로 필터만 얹었다.
+
+```python
+stream = (tx for tx in self.repo.iter_latest() if conditions.matches(tx))
+return itertools.islice(stream, limit) if limit else stream
+```
+
+결과를 리스트로 모으지 않아서, 조건에 맞는 게 금방 `limit` 만큼 나오면 파일 앞부분은
+아예 읽지 않는다.
+
+### 데코레이터를 쓴 곳
+
+| 데코레이터 | 붙인 곳 | 하는 일 |
+| --- | --- | --- |
+| `@handle_errors` | `cli.run` | 예외를 `[오류]`/`[힌트]` 로 바꾸고 종료 코드를 돌려준다 |
+| `@log_call` | 저장소·서비스의 쓰기 함수 | 어떤 함수가 어떤 인자로 불렸는지 로그 |
+| `@timed` | 전체 재작성·집계처럼 무거운 작업 | 소요 시간 측정 |
+
+예외 처리와 로그는 거의 모든 명령에 필요하지만 '용돈 기입장'이라는 본래 일과는 상관이 없다.
+각 함수에 `try/except` 를 흩뿌리는 대신 한곳에 모아 두면, 출력 문구를 바꿀 때도 한 군데만 고친다.
+
+## 테스트
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+표준 `unittest` 만 쓴다. 40개가 돈다.
+
+입력 검증, 역순 스트리밍(블록 경계 포함), 쓰기 실패 시 원본 보존, CRUD, 검색 조건,
+월별 집계와 예산 초과, 카테고리 삭제 정책, CSV 왕복, 반복 내역 중복 방지,
+한글 열 맞춤, 그리고 CLI 종료 코드까지 본다.
