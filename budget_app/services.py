@@ -12,16 +12,17 @@ import itertools
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from .decorators import log_call
+from .decorators import log_call, timed
 from .errors import ValidationError
 from .models import (
     Transaction,
     parse_amount,
     parse_date,
+    parse_month,
     parse_tags,
     parse_type,
 )
-from .storage import CategoryStore, TransactionRepository
+from .storage import BudgetStore, CategoryStore, TransactionRepository
 
 
 @dataclass
@@ -164,3 +165,96 @@ class TransactionService:
                 f"등록된 카테고리: {registered} / 새로 만들려면 category add",
             )
         return clean
+
+
+@dataclass
+class MonthlySummary:
+    """월별 요약 결과. 계산만 담고, 화면 문구는 formatting 이 만든다."""
+
+    month: str
+    count: int
+    income: int
+    expense: int
+    top_expenses: list[tuple[str, int]]
+    budget: int | None = None
+
+    @property
+    def balance(self) -> int:
+        """잔액 = 총수입 - 총지출."""
+        return self.income - self.expense
+
+    @property
+    def is_empty(self) -> bool:
+        return self.count == 0
+
+    @property
+    def usage_rate(self) -> float | None:
+        """예산 대비 사용률(%). 예산이 없으면 None."""
+        if not self.budget:
+            return None
+        return round(self.expense / self.budget * 100, 1)
+
+    @property
+    def is_over_budget(self) -> bool:
+        return self.budget is not None and self.expense > self.budget
+
+    @property
+    def over_amount(self) -> int:
+        """예산을 넘긴 금액. 넘지 않았으면 0."""
+        if not self.is_over_budget or self.budget is None:
+            return 0
+        return self.expense - self.budget
+
+
+class BudgetService:
+    """월별 집계와 예산 규칙."""
+
+    def __init__(self, repo: TransactionRepository, budgets: BudgetStore) -> None:
+        self.repo = repo
+        self.budgets = budgets
+
+    @log_call
+    def set_budget(self, month: str, amount: str | int) -> int:
+        """그 달 예산을 저장하고 저장된 금액을 돌려준다."""
+        value = parse_amount(amount)
+        self.budgets.set(parse_month(month), value)
+        return value
+
+    @timed
+    @log_call
+    def summarize(self, month: str, top_n: int = 3) -> MonthlySummary:
+        """한 달치 수입·지출·카테고리별 지출 TOP N 을 집계한다.
+
+        합계를 내는 데는 순서가 필요 없으므로 정렬 없이 순방향으로 한 번만 훑는다.
+        거래를 리스트에 모으지 않고 숫자만 누적하므로, 거래가 몇만 건이어도
+        메모리에 남는 건 카테고리 개수만큼의 작은 사전 하나뿐이다.
+        """
+        target = parse_month(month)
+        count = income = expense = 0
+        by_category: dict[str, int] = {}
+
+        for tx in self.repo.iter_all():
+            if tx.month != target:
+                continue
+            count += 1
+            if tx.type == "income":
+                income += tx.amount
+            else:
+                expense += tx.amount
+                by_category[tx.category] = by_category.get(tx.category, 0) + tx.amount
+
+        if top_n < 1:
+            raise ValidationError("--top 은 1 이상이어야 합니다.", "예: --top 3")
+
+        # 금액 내림차순, 같으면 이름순으로 고정해 출력이 매번 같게 한다
+        ranked = sorted(by_category.items(), key=lambda kv: (-kv[1], kv[0]))[:top_n]
+        budget = self.budgets.get(target)
+
+        return MonthlySummary(
+            month=target,
+            count=count,
+            income=income,
+            expense=expense,
+            top_expenses=ranked,
+            budget=budget.amount if budget else None,
+        )
