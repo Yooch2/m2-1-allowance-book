@@ -18,16 +18,19 @@ from typing import Any
 
 from .decorators import handle_errors, setup_logging
 from .errors import EXIT_OK, AppError, ValidationError
-from .formatting import render_transactions
-from .models import parse_amount, parse_date, parse_tags, parse_type
-from .services import CategoryService, TransactionService
+from .formatting import render_summary, render_transactions
+from .models import parse_amount, parse_date, parse_month, parse_tags, parse_type
+from .services import BudgetService, CategoryService, SearchFilter, TransactionService
 from .storage import (
     DEFAULT_DATA_DIR,
+    BudgetStore,
     CategoryStore,
     TransactionRepository,
 )
 
 DEFAULT_LIST_LIMIT = 10
+DEFAULT_SEARCH_LIMIT = 20
+DEFAULT_TOP_N = 3
 
 
 # ------------------------------------------------------------- 조립
@@ -40,7 +43,9 @@ class App:
     data_dir: Path
     repo: TransactionRepository
     categories: CategoryStore
+    budgets: BudgetStore
     transactions: TransactionService
+    budget_service: BudgetService
     category_service: CategoryService
 
 
@@ -52,12 +57,15 @@ def build_app(data_dir: Path) -> App:
     """
     repo = TransactionRepository(data_dir)
     categories = CategoryStore(data_dir)
+    budgets = BudgetStore(data_dir)
 
     created: list[str] = []
     if repo.ensure_initialized():
         created.append(repo.FILENAME)
     if categories.ensure_initialized():
         created.append(f"{categories.FILENAME} (기본 카테고리 생성)")
+    if budgets.ensure_initialized():
+        created.append(budgets.FILENAME)
     if created:
         print(f"[안내] 저장 파일을 새로 만들었습니다: {', '.join(created)}")
         print(f"[안내] 저장 위치: {data_dir.resolve()}")
@@ -67,7 +75,9 @@ def build_app(data_dir: Path) -> App:
         data_dir=data_dir,
         repo=repo,
         categories=categories,
+        budgets=budgets,
         transactions=transactions,
+        budget_service=BudgetService(repo, budgets),
         category_service=CategoryService(categories, repo),
     )
 
@@ -145,6 +155,38 @@ def cmd_list(app: App, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_search(app: App, args: argparse.Namespace) -> int:
+    """조건에 맞는 거래를 최신순으로 출력한다."""
+    if args.limit < 1:
+        raise ValidationError("--limit 은 1 이상이어야 합니다.", "예: --limit 10")
+
+    conditions = SearchFilter(
+        date_from=parse_date(args.date_from) if args.date_from else None,
+        date_to=parse_date(args.date_to) if args.date_to else None,
+        category=args.category,
+        type=parse_type(args.type) if args.type else None,
+        keyword=args.keyword,
+        tag=args.tag,
+    )
+    if conditions.date_from and conditions.date_to and conditions.date_from > conditions.date_to:
+        raise ValidationError(
+            "--from 이 --to 보다 뒤입니다.",
+            f"--from {conditions.date_to} --to {conditions.date_from} 처럼 순서를 바꿔 보세요.",
+        )
+    if conditions.is_empty():
+        print("[안내] 조건을 주지 않아 전체에서 최신순으로 보여줍니다.")
+
+    emit(render_transactions(app.transactions.search(conditions, args.limit)))
+    return EXIT_OK
+
+
+def cmd_summary(app: App, args: argparse.Namespace) -> int:
+    """월별 요약과 예산 사용률을 출력한다."""
+    summary = app.budget_service.summarize(parse_month(args.month), top_n=args.top)
+    emit(render_summary(summary))
+    return EXIT_OK
+
+
 # ------------------------------------------------------------- 명령어 정의
 
 
@@ -178,6 +220,30 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"출력할 건수 (기본: {DEFAULT_LIST_LIMIT})",
     )
     p_list.set_defaults(handler=cmd_list)
+
+    p_search = sub.add_parser("search", help="조건으로 거래 검색")
+    p_search.add_argument("--from", dest="date_from", metavar="YYYY-MM-DD", help="시작 날짜(포함)")
+    p_search.add_argument("--to", dest="date_to", metavar="YYYY-MM-DD", help="끝 날짜(포함)")
+    p_search.add_argument("--category", metavar="이름", help="카테고리")
+    p_search.add_argument("--type", choices=("income", "expense"), help="income 또는 expense")
+    p_search.add_argument("--q", dest="keyword", metavar="키워드", help="메모에 포함된 말")
+    p_search.add_argument("--tag", metavar="태그", help="태그 하나")
+    p_search.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_SEARCH_LIMIT,
+        metavar="N",
+        help=f"출력할 건수 (기본: {DEFAULT_SEARCH_LIMIT})",
+    )
+    p_search.set_defaults(handler=cmd_search)
+
+    p_summary = sub.add_parser("summary", help="월별 요약 (예산 사용률 포함)")
+    p_summary.add_argument("--month", required=True, metavar="YYYY-MM", help="요약할 달")
+    p_summary.add_argument(
+        "--top", type=int, default=DEFAULT_TOP_N, metavar="N",
+        help=f"지출 상위 카테고리 개수 (기본: {DEFAULT_TOP_N})",
+    )
+    p_summary.set_defaults(handler=cmd_summary)
 
     return parser
 
