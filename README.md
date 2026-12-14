@@ -640,14 +640,61 @@ python tools/bench_streaming.py 500000
 
 ### 데코레이터를 쓴 곳
 
-| 데코레이터 | 붙인 곳 | 하는 일 |
-| --- | --- | --- |
-| `@handle_errors` | `cli.run` | 예외를 `[오류]`/`[힌트]` 로 바꾸고 종료 코드를 돌려준다 |
-| `@log_call` | 저장소·서비스의 쓰기 함수 | 어떤 함수가 어떤 인자로 불렸는지 로그 |
-| `@timed` | 전체 재작성·집계처럼 무거운 작업 | 소요 시간 측정 |
+3개를 만들어 **23곳**에 붙였다.
+
+| 데코레이터 | 목적 | 왜 거기 붙였나 | 붙인 곳 |
+| --- | --- | --- | --- |
+| `@handle_errors` | 예외 → `[오류]`/`[힌트]` + 종료 코드 | **명령이 지나가는 길목이 한 곳**이라 여기만 막으면 모든 명령이 보호된다 | `cli.run()` 1곳 |
+| `@log_call` | 어떤 인자로 불렸는지 로그 | **데이터를 바꾸는 함수**만. 조회는 로그를 남겨도 쓸모가 없다 | 21곳 (아래) |
+| `@timed` | 소요 시간 측정 | **파일을 통째로 다시 쓰거나 전부 훑는 함수**만. 가벼운 함수까지 재면 로그만 지저분해진다 | 10곳 (아래) |
+
+`@log_call` 과 `@timed` 가 붙은 자리 — 직접 확인하려면
+`grep -rn "@log_call\|@timed" budget_app/`
+
+| 파일 | 함수 | `@timed` | `@log_call` | 왜 |
+| --- | --- | :---: | :---: | --- |
+| storage | `write_jsonl_atomic()` | O | | 전체 재작성의 실제 비용이 여기 모인다 |
+| storage | `replace()` / `delete()` | O | O | 수정·삭제는 파일을 다시 쓴다 |
+| storage | `rename_category()` | O | O | 거래 전부를 훑어 카테고리를 바꾼다 |
+| storage | `add_many()` | O | O | import 로 수천 건이 들어올 수 있다 |
+| storage | `backup_data_dir()` | O | O | 파일 복사라 커질수록 느려진다 |
+| storage | `add()`, `set()`, `remove()` | | O | 한 줄 쓰기라 시간은 안 재도 된다 |
+| services | `summarize()` | O | O | 그 달을 찾으려 전 기간을 훑는다 |
+| services | `import_csv()` / `export_csv()` | O | O | 건수에 비례해 오래 걸린다 |
+| services | `apply()` (반복 내역) | O | O | 규칙 수만큼 거래를 만든다 |
+| services | `create()`, `update()`, `delete()` 등 | | O | 데이터를 바꾸는 입구 |
 
 예외 처리와 로그는 거의 모든 명령에 필요하지만 '용돈 기입장'이라는 본래 일과는 상관이 없다.
 각 함수에 `try/except` 를 흩뿌리는 대신 한곳에 모아 두면, 출력 문구를 바꿀 때도 한 군데만 고친다.
+
+**쌓은 순서에도 뜻이 있다.** `@timed` 를 `@log_call` 위에 붙였으니 바깥이 `timed` 다.
+그래서 측정 시간 안에 로그를 찍는 시간까지 들어간다. 반대로 했으면 순수 실행 시간만 쟀을 것이다.
+둘 다 debug 로그라 여기선 차이가 없지만, 순서가 결과를 바꾼다는 건 알고 붙였다.
+
+```python
+# storage.py 317
+@timed          # ← 바깥
+@log_call       # ← 안쪽
+def replace(self, tx_id: str, updated: Transaction) -> None:
+```
+
+**직접 보려면** `--verbose` 를 붙인다.
+
+```bash
+$ python -m budget_app --verbose delete --id TX-000001
+[DEBUG] budget_app: call delete(args=('TX-000001',), kwargs={})    # services 계층 진입
+[DEBUG] budget_app: call delete(args=('TX-000001',), kwargs={})    # storage 계층 진입
+[DEBUG] budget_app: write_jsonl_atomic 소요 0.2ms                  # 실제 파일 교체
+[DEBUG] budget_app: done delete                                    # storage 빠져나옴
+[DEBUG] budget_app: delete 소요 0.3ms                              # storage @timed
+[DEBUG] budget_app: done delete                                    # services 빠져나옴
+[삭제 완료] id=TX-000001
+  삭제한 내역: TX-000001 | 2024-01-15 | expense | food | 15,000원 | 점심
+```
+
+`call delete` 가 **두 번** 찍히는 건 버그가 아니다. `services.delete()` 와
+`storage.delete()` 양쪽에 `@log_call` 이 붙어 있어서, 로그만 봐도 **계층을 몇 개
+통과했는지** 보인다. 들어간 순서와 빠져나온 순서가 거울처럼 뒤집혀 있는 것도 그래서다.
 
 ### 타입 힌트를 쓴 곳
 
