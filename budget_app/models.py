@@ -136,8 +136,10 @@ def parse_date(raw: str) -> str:
     try:
         _date.fromisoformat(text)
     except ValueError as exc:
+        # 자리수는 맞지만 13월이나 2월 30일처럼 달력에 없는 날짜인 경우
         raise ValidationError(
-            f"달력에 없는 날짜입니다: {text}", "예: 2024-02-29 는 윤년에만 있습니다."
+            "날짜 형식이 올바르지 않습니다 (YYYY-MM-DD).",
+            f"예: 2024-01-15 / 달력에 없는 날짜입니다 (입력값: {text})",
         ) from exc
     return text
 
