@@ -383,6 +383,89 @@ return itertools.islice(stream, limit) if limit else stream
 예외 처리와 로그는 거의 모든 명령에 필요하지만 '용돈 기입장'이라는 본래 일과는 상관이 없다.
 각 함수에 `try/except` 를 흩뿌리는 대신 한곳에 모아 두면, 출력 문구를 바꿀 때도 한 군데만 고친다.
 
+### 타입 힌트를 쓴 곳
+
+타입 힌트는 주석이 아니라 **계약**이다. 함수 본문을 안 읽어도 뭘 넣고 뭐가 나오는지 알 수 있다.
+
+**전후 비교 — 같은 함수, 힌트만 뺀 것**
+
+```python
+# 힌트가 없으면: 이 함수를 쓰려면 본문을 읽어야 한다
+def latest(self, limit=None):
+    ...
+# limit 에 "10" 같은 문자열을 넣어도 되나? 반환값을 두 번 돌려도 되나? 모른다.
+
+# 힌트가 있으면: 시그니처만 보고 끝
+def latest(self, limit: int | None = None) -> Iterator[Transaction]:
+    ...
+# limit 는 정수 아니면 None, 반환값은 리스트가 아니라 한 번만 도는 흐름.
+```
+
+**실제로 버그를 막은 자리**
+
+`BudgetStore.get()` 의 반환형에 `None` 을 적어 뒀더니, 쓰는 쪽에서 바로 `.amount` 를
+쓰려는 순간 에디터가 경고를 띄웠다. 그래서 분기를 넣었다.
+
+```python
+# storage.py 397 — "없을 수도 있다"를 타입으로 못 박았다
+def get(self, month: str) -> Budget | None:
+    for budget in self.list():
+        if budget.month == month:
+            return budget
+    return None
+
+# services.py 269 — 그래서 이 분기를 넣게 됐다
+budget=budget.amount if budget else None,
+#      ^^^^^^^^^^^^^ 예산을 한 번도 설정 안 한 달이면 budget 이 None 이라
+#                    바로 .amount 를 쓰면 AttributeError 가 난다
+```
+
+`-> Budget` 이라고만 적었으면 "항상 있다"는 뜻이 되어서, 예산 없는 달에 `summary` 를
+돌리는 순간 터졌을 것이다. 실제로 그런 달이 있고, 테스트에도 있다
+(`test_거래가_없는_달은_데이터_없음`).
+
+**반환형으로 "두 번 돌릴 수 있는지"를 구분한다**
+
+| 반환형 | 읽는 사람이 알게 되는 것 | 예 |
+| --- | --- | --- |
+| `Iterator[Transaction]` | 리스트가 아니다. **한 번만** 돌릴 수 있다 | `iter_latest()`, `iter_all()` |
+| `list[Budget]` | 다 모아서 준다. 여러 번 돌려도 된다 | `BudgetStore.list()` |
+| `Budget \| None` | **없을 수 있다.** 바로 속성에 접근하면 안 된다 | `BudgetStore.get()` |
+| `int` (명령 처리기 전부) | 돌려주는 값이 **종료 코드**다 | `cmd_add()`, `cmd_list()` … |
+
+이 구분이 실제로 코드를 바꿨다. 카테고리 목록은 `add` 할 때 "중복인지" 보고 "등록된 목록"도
+보여줘야 해서 두 번 쓴다. 그래서 일부러 제너레이터가 아니라 `list[str]` 로 받는다.
+
+```python
+# storage.py 157 — 두 번 봐야 하니까 리스트로
+def list(self) -> list[str]:
+    return [str(row["name"]) for row in iter_jsonl(self.path) if "name" in row]
+```
+
+**데이터 구조도 같은 방식으로 계약을 적어 뒀다**
+
+```python
+# models.py 25
+@dataclass
+class Transaction:
+    id: str
+    date: str          # YYYY-MM-DD
+    type: str          # income | expense
+    category: str
+    amount: int        # 양수
+    memo: str = ""
+    tags: list[str] = field(default_factory=list)
+```
+
+`amount: int` 라고 적혀 있으니 `"15000"` 문자열이 들어오면 안 된다는 걸 알 수 있고,
+`tags: list[str]` 이라 쉼표로 이어 붙인 문자열이 아니라 목록이라는 게 드러난다.
+실제로 CSV 에서 읽을 때 `parse_tags()` 로 목록으로 바꿔 넣는 이유가 이것이다.
+
+**솔직한 한계** — 파이썬은 타입 힌트를 **실행할 때 검사하지 않는다.**
+값이 규칙에 맞는지는 `models.py` 의 `parse_*` 함수가 따로 본다.
+타입 힌트가 하는 일은 읽는 사람과 에디터에게 계약을 알려주는 것뿐이다.
+`mypy` 같은 검사기를 돌리면 더 잡히겠지만, 외부 라이브러리 금지 제약이라 설치하지 않았다.
+
 ## 테스트
 
 ```bash
