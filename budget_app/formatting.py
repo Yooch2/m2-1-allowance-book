@@ -14,7 +14,7 @@ from __future__ import annotations
 import unicodedata
 from collections.abc import Iterable, Iterator
 
-from .models import Budget, Transaction
+from .models import Budget, RecurringRule, Transaction
 from .services import MonthlySummary
 
 # (제목, 폭, 우측정렬 여부)
@@ -141,3 +141,19 @@ def render_categories(names: list[str]) -> Iterator[str]:
     for name in names:
         yield f"- {name}"
     yield f"({len(names)}개)"
+
+
+def render_rules(rules: list[RecurringRule]) -> Iterator[str]:
+    """반복 내역 규칙 목록을 출력할 줄들로 바꾼다."""
+    if not rules:
+        yield "[안내] 등록된 반복 내역이 없습니다."
+        yield "[힌트] recurring add 로 월급·월세 같은 고정 내역을 등록하세요."
+        return
+    yield f"{pad('ID', 6)} | {pad('매달', 6)} | {pad('타입', 7)} | {pad('카테고리', 12)} | {pad('금액', 14, right=True)} | 메모"
+    yield f"{'-' * 6}-+-{'-' * 6}-+-{'-' * 7}-+-{'-' * 12}-+-{'-' * 14}-+-{'-' * 4}"
+    for rule in rules:
+        yield (
+            f"{pad(rule.id, 6)} | {pad(f'{rule.day}일', 6)} | {pad(rule.type, 7)} | "
+            f"{pad(rule.category, 12)} | {pad(format_won(rule.amount), 14, right=True)} | {rule.memo}"
+        ).rstrip()
+    yield f"({len(rules)}개)"

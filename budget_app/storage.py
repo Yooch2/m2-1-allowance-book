@@ -24,7 +24,7 @@ from typing import Any
 
 from .decorators import log, log_call, timed
 from .errors import AppError, NotFoundError, ValidationError
-from .models import Budget, Transaction
+from .models import Budget, RecurringRule, Transaction
 
 DEFAULT_DATA_DIR = Path("./data")
 DEFAULT_CATEGORIES: tuple[str, ...] = ("food", "transport", "rent", "etc")
@@ -434,3 +434,59 @@ def backup_data_dir(data_dir: Path) -> tuple[Path, list[str]]:
     for source in sources:
         shutil.copy2(source, target / source.name)
     return target, [p.name for p in sources]
+
+
+# ------------------------------------------------------------- 반복 내역
+
+
+RULE_PREFIX = "RC-"
+RULE_WIDTH = 3
+
+
+def format_rule_id(number: int) -> str:
+    """1 -> 'RC-001'."""
+    return f"{RULE_PREFIX}{number:0{RULE_WIDTH}d}"
+
+
+class RecurringStore:
+    """반복 내역 규칙 저장소. data/recurring.jsonl 담당."""
+
+    FILENAME = "recurring.jsonl"
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir
+        self.path = data_dir / self.FILENAME
+
+    def ensure_initialized(self) -> bool:
+        if self.path.exists():
+            return False
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.touch()
+        return True
+
+    def list(self) -> list[RecurringRule]:
+        """등록된 규칙 전부. 보통 몇 줄이라 목록으로 받는다."""
+        return [RecurringRule.from_dict(row) for row in iter_jsonl(self.path) if "day" in row]
+
+    def next_id(self) -> str:
+        """다음 규칙 id. 지웠다 다시 만들어도 번호가 겹치지 않게 최댓값+1 로 한다."""
+        numbers = [
+            int(rule.id[len(RULE_PREFIX) :])
+            for rule in self.list()
+            if rule.id.startswith(RULE_PREFIX) and rule.id[len(RULE_PREFIX) :].isdigit()
+        ]
+        return format_rule_id(max(numbers, default=0) + 1)
+
+    @log_call
+    def add(self, rule: RecurringRule) -> RecurringRule:
+        append_jsonl(self.path, rule.to_dict())
+        return rule
+
+    @log_call
+    def remove(self, rule_id: str) -> None:
+        rules = self.list()
+        if not any(r.id == rule_id for r in rules):
+            raise NotFoundError(
+                f"없는 규칙입니다: id={rule_id}", "recurring list 로 등록된 규칙을 확인하세요."
+            )
+        write_jsonl_atomic(self.path, (r.to_dict() for r in rules if r.id != rule_id))

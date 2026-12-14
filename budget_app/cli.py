@@ -24,14 +24,16 @@ from .formatting import (
     format_won,
     render_budgets,
     render_categories,
+    render_rules,
     render_summary,
     render_transactions,
 )
-from .models import parse_amount, parse_date, parse_month, parse_tags, parse_type
+from .models import parse_amount, parse_date, parse_day, parse_month, parse_tags, parse_type
 from .services import (
     BudgetService,
     CategoryService,
     CsvService,
+    RecurringService,
     SearchFilter,
     TransactionService,
 )
@@ -39,6 +41,7 @@ from .storage import (
     DEFAULT_DATA_DIR,
     BudgetStore,
     CategoryStore,
+    RecurringStore,
     TransactionRepository,
     backup_data_dir,
 )
@@ -59,10 +62,12 @@ class App:
     repo: TransactionRepository
     categories: CategoryStore
     budgets: BudgetStore
+    recurring: RecurringStore
     transactions: TransactionService
     budget_service: BudgetService
     category_service: CategoryService
     csv_service: CsvService
+    recurring_service: RecurringService
 
 
 def build_app(data_dir: Path) -> App:
@@ -74,6 +79,7 @@ def build_app(data_dir: Path) -> App:
     repo = TransactionRepository(data_dir)
     categories = CategoryStore(data_dir)
     budgets = BudgetStore(data_dir)
+    recurring = RecurringStore(data_dir)
 
     created: list[str] = []
     if repo.ensure_initialized():
@@ -82,6 +88,8 @@ def build_app(data_dir: Path) -> App:
         created.append(f"{categories.FILENAME} (기본 카테고리 생성)")
     if budgets.ensure_initialized():
         created.append(budgets.FILENAME)
+    if recurring.ensure_initialized():
+        created.append(recurring.FILENAME)
     if created:
         print(f"[안내] 저장 파일을 새로 만들었습니다: {', '.join(created)}")
         print(f"[안내] 저장 위치: {data_dir.resolve()}")
@@ -92,10 +100,12 @@ def build_app(data_dir: Path) -> App:
         repo=repo,
         categories=categories,
         budgets=budgets,
+        recurring=recurring,
         transactions=transactions,
         budget_service=BudgetService(repo, budgets),
         category_service=CategoryService(categories, repo),
         csv_service=CsvService(repo, categories),
+        recurring_service=RecurringService(recurring, repo, transactions),
     )
 
 
@@ -348,6 +358,53 @@ def cmd_backup(app: App, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_recurring(app: App, args: argparse.Namespace) -> int:
+    """반복 내역 규칙 등록/조회/삭제와 특정 달 적용."""
+    service = app.recurring_service
+
+    if args.action == "list":
+        emit(render_rules(service.list()))
+        return EXIT_OK
+
+    if args.action == "add":
+        print(f"[안내] 등록된 카테고리: {', '.join(app.categories.list())}")
+        day = ask("매달 며칠(1~28): ", parse_day)
+        rule_type = ask("타입(income/expense): ", parse_type)
+        category = ask("카테고리: ", app.transactions._require_category)
+        amount = ask("금액(양수): ", parse_amount)
+        memo = ask("메모(선택): ", str.strip, allow_empty=True)
+        tags = ask("태그(쉼표로 구분, 없으면 엔터): ", parse_tags, allow_empty=True, default=[])
+        rule = service.add(
+            day=day, type=rule_type, category=category, amount=amount, memo=memo, tags=tags
+        )
+        print(f"[저장 완료] id={rule.id} (매달 {rule.day}일)")
+        print("[안내] recurring apply --month YYYY-MM 로 그 달에 반영합니다.")
+        return EXIT_OK
+
+    if args.action == "remove":
+        emit(render_rules(service.list()))
+        rule_id = ask("삭제할 규칙 id: ", str.strip)
+        service.remove(rule_id)
+        print(f"[삭제 완료] id={rule_id}")
+        return EXIT_OK
+
+    # apply
+    if not args.month:
+        raise ValidationError(
+            "recurring apply 에는 --month 가 필요합니다.",
+            "예: recurring apply --month 2024-03",
+        )
+    report = service.apply(parse_month(args.month))
+    print(f"[완료] created={len(report.created)}, skipped={len(report.skipped)}")
+    for tx in report.created:
+        print(f"  + {format_transaction(tx)}")
+    for reason in report.skipped:
+        print(f"  - 건너뜀 {reason}")
+    if not report.created and not report.skipped:
+        print("[안내] 등록된 반복 내역이 없습니다.")
+    return EXIT_OK
+
+
 # ------------------------------------------------------------- 명령어 정의
 
 
@@ -449,6 +506,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_backup = sub.add_parser("backup", help="저장 파일을 타임스탬프 폴더로 백업")
     p_backup.set_defaults(handler=cmd_backup)
+
+    p_recurring = sub.add_parser("recurring", help="반복 내역(월급·월세) 등록과 적용")
+    p_recurring.add_argument(
+        "action",
+        choices=("add", "list", "remove", "apply"),
+        help="add·remove 는 대화형, apply 는 --month 와 함께",
+    )
+    p_recurring.add_argument("--month", metavar="YYYY-MM", help="apply 할 달")
+    p_recurring.set_defaults(handler=cmd_recurring)
 
     return parser
 

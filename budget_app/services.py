@@ -18,14 +18,21 @@ from pathlib import Path
 from .decorators import log_call, timed
 from .errors import NotFoundError, ValidationError
 from .models import (
+    RecurringRule,
     Transaction,
     parse_amount,
     parse_date,
+    parse_day,
     parse_month,
     parse_tags,
     parse_type,
 )
-from .storage import BudgetStore, CategoryStore, TransactionRepository
+from .storage import (
+    BudgetStore,
+    CategoryStore,
+    RecurringStore,
+    TransactionRepository,
+)
 
 
 @dataclass
@@ -447,3 +454,102 @@ class CsvService:
             memo=(row.get("memo") or "").strip(),
             tags=parse_tags(row.get("tags") or ""),
         )
+
+
+@dataclass
+class ApplyReport:
+    """recurring apply 결과."""
+
+    created: list[Transaction] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+
+
+class RecurringService:
+    """반복 내역 규칙 관리와 특정 달 적용.
+
+    월급·월세처럼 매달 같은 날 같은 금액이 오가는 내역을 규칙으로 등록해 두고,
+    달이 바뀌면 apply 한 번으로 거래를 만든다.
+    """
+
+    def __init__(
+        self,
+        store: RecurringStore,
+        repo: TransactionRepository,
+        transactions: TransactionService,
+    ) -> None:
+        self.store = store
+        self.repo = repo
+        self.transactions = transactions
+
+    def list(self) -> list[RecurringRule]:
+        return self.store.list()
+
+    @log_call
+    def add(
+        self,
+        *,
+        day: str | int,
+        type: str,
+        category: str,
+        amount: str | int,
+        memo: str = "",
+        tags: str | list[str] = "",
+    ) -> RecurringRule:
+        """규칙 등록. 검증 규칙은 거래와 같은 함수를 쓴다."""
+        extra = tags if isinstance(tags, list) else parse_tags(tags)
+        rule = RecurringRule(
+            id=self.store.next_id(),
+            day=parse_day(day),
+            type=parse_type(type),
+            category=self.transactions._require_category(category),
+            amount=parse_amount(amount),
+            memo=memo.strip(),
+            tags=extra,
+        )
+        return self.store.add(rule)
+
+    @log_call
+    def remove(self, rule_id: str) -> None:
+        self.store.remove(rule_id)
+
+    @timed
+    @log_call
+    def apply(self, month: str) -> ApplyReport:
+        """그 달에 규칙대로 거래를 만든다.
+
+        같은 규칙을 두 번 적용해 내역이 중복되는 걸 막으려고, 만들어진 거래에
+        규칙 id 를 태그로 달아 둔다. 적용 전에 그 달 거래의 태그를 한 번 훑어
+        이미 있는 규칙은 건너뛴다.
+        """
+        target = parse_month(month)
+        rules = self.store.list()
+        report = ApplyReport()
+        if not rules:
+            return report
+
+        applied_ids = {
+            tag
+            for tx in self.repo.iter_all()
+            if tx.month == target
+            for tag in tx.tags
+            if tag.startswith("RC-")
+        }
+
+        for rule in rules:
+            if rule.id in applied_ids:
+                report.skipped.append(f"{rule.id}: 이 달에 이미 적용돼 있습니다")
+                continue
+            try:
+                tx = self.transactions.create(
+                    date=f"{target}-{rule.day:02d}",
+                    type=rule.type,
+                    category=rule.category,
+                    amount=rule.amount,
+                    memo=rule.memo,
+                    tags=[*rule.tags, rule.id],  # 규칙 id 를 표시로 남긴다
+                )
+                report.created.append(tx)
+            except ValidationError as err:
+                report.skipped.append(f"{rule.id}: {err.reason}")
+
+        return report
