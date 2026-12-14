@@ -708,7 +708,7 @@ def latest(self, limit=None):
     ...
 # limit 에 "10" 같은 문자열을 넣어도 되나? 반환값을 두 번 돌려도 되나? 모른다.
 
-# 힌트가 있으면: 시그니처만 보고 끝
+# 힌트가 있으면: 시그니처만 보고 끝 (services.py 149)
 def latest(self, limit: int | None = None) -> Iterator[Transaction]:
     ...
 # limit 는 정수 아니면 None, 반환값은 리스트가 아니라 한 번만 도는 흐름.
