@@ -290,3 +290,47 @@ class TransactionRepository:
     def count_in_category(self, category: str) -> int:
         """해당 카테고리를 쓰는 거래 건수 (카테고리 삭제 전 확인용)."""
         return sum(1 for tx in self.iter_all() if tx.category == category)
+
+    @timed
+    @log_call
+    def replace(self, tx_id: str, updated: Transaction) -> None:
+        """id 가 같은 줄을 새 내용으로 갈아 끼운다.
+
+        JSONL 은 줄 길이가 제각각이라 '그 줄만' 고쳐 쓸 수 없다.
+        그래서 전체를 다시 쓰는데, 읽으면서 바로 임시 파일로 흘려보내므로
+        메모리에 올라오는 건 여전히 한 줄뿐이다.
+        교체는 write_jsonl_atomic 안의 os.replace 가 맡는다.
+        """
+        if not self._exists(tx_id):
+            raise NotFoundError(
+                f"없는 데이터입니다: id={tx_id}",
+                "list 명령으로 존재하는 id 를 먼저 확인하세요.",
+            )
+        write_jsonl_atomic(
+            self.path,
+            (
+                updated.to_dict() if str(row.get("id")) == tx_id else row
+                for row in iter_jsonl(self.path)
+            ),
+        )
+
+    @timed
+    @log_call
+    def delete(self, tx_id: str) -> None:
+        """id 가 같은 줄을 빼고 전부 다시 쓴다."""
+        if not self._exists(tx_id):
+            raise NotFoundError(
+                f"없는 데이터입니다: id={tx_id}",
+                "list 명령으로 존재하는 id 를 먼저 확인하세요.",
+            )
+        write_jsonl_atomic(
+            self.path,
+            (row for row in iter_jsonl(self.path) if str(row.get("id")) != tx_id),
+        )
+
+    def _exists(self, tx_id: str) -> bool:
+        """재작성 전에 대상이 있는지 먼저 본다.
+
+        없는 id 로 파일을 통째로 다시 쓰는 헛수고를 막는다.
+        """
+        return any(str(row.get("id")) == tx_id for row in iter_jsonl_reverse(self.path))
