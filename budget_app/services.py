@@ -258,3 +258,62 @@ class BudgetService:
             top_expenses=ranked,
             budget=budget.amount if budget else None,
         )
+
+
+class CategoryService:
+    """카테고리 관리 규칙.
+
+    카테고리 목록만 보면 삭제는 한 줄 지우기지만, 그 카테고리를 쓰던 거래가
+    남아 있으면 목록에 없는 카테고리를 가리키는 내역이 생긴다. 그래서 거래
+    저장소까지 함께 보는 이 계층이 삭제 정책을 들고 있다.
+    """
+
+    def __init__(self, categories: CategoryStore, repo: TransactionRepository) -> None:
+        self.categories = categories
+        self.repo = repo
+
+    def list(self) -> list[str]:
+        return self.categories.list()
+
+    @log_call
+    def add(self, name: str) -> str:
+        return self.categories.add(name)
+
+    @log_call
+    def remove(self, name: str, replace_with: str | None = None) -> int:
+        """카테고리 삭제. 사용 중이면 막거나, 대체 카테고리로 옮긴 뒤 지운다.
+
+        돌려주는 값은 다른 카테고리로 옮긴 거래 건수.
+        """
+        clean = name.strip()
+        if not self.categories.exists(clean):
+            raise ValidationError(
+                f"'{clean}' 카테고리가 없습니다.", "category list 로 목록을 확인하세요."
+            )
+
+        used = self.repo.count_in_category(clean)
+
+        if used and replace_with is None:
+            raise ValidationError(
+                f"'{clean}' 카테고리를 쓰는 거래가 {used}건 있어 삭제할 수 없습니다.",
+                f"남길 카테고리로 옮기려면 category remove {clean} --replace-with <카테고리>",
+            )
+
+        moved = 0
+        if used and replace_with is not None:
+            target = replace_with.strip()
+            if target == clean:
+                raise ValidationError(
+                    "대체 카테고리가 삭제할 카테고리와 같습니다.",
+                    "다른 카테고리 이름을 적으세요.",
+                )
+            if not self.categories.exists(target):
+                registered = ", ".join(self.categories.list())
+                raise ValidationError(
+                    f"대체 카테고리가 등록돼 있지 않습니다: {target}",
+                    f"등록된 카테고리: {registered}",
+                )
+            moved = self.repo.rename_category(clean, target)
+
+        self.categories.remove(clean)
+        return moved

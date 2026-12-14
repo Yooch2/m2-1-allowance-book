@@ -293,6 +293,27 @@ class TransactionRepository:
 
     @timed
     @log_call
+    def rename_category(self, old: str, new: str) -> int:
+        """거래들의 카테고리 이름을 한꺼번에 바꾸고 바뀐 건수를 돌려준다.
+
+        카테고리를 지우면서 쓰던 내역을 다른 카테고리로 옮길 때 쓴다.
+        여기서도 읽으면서 임시 파일로 흘려보내고 마지막에 원자적으로 교체한다.
+        """
+        changed = 0
+
+        def rewritten() -> Iterator[dict[str, Any]]:
+            nonlocal changed
+            for row in iter_jsonl(self.path):
+                if row.get("category") == old:
+                    row["category"] = new
+                    changed += 1
+                yield row
+
+        write_jsonl_atomic(self.path, rewritten())
+        return changed
+
+    @timed
+    @log_call
     def replace(self, tx_id: str, updated: Transaction) -> None:
         """id 가 같은 줄을 새 내용으로 갈아 끼운다.
 
