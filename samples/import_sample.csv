@@ -1,0 +1,5 @@
+date,type,category,amount,memo,tags
+2024-03-02,income,salary,2500000,3월 월급,fixed
+2024-03-03,expense,food,12000,김치찌개,"meal,lunch"
+2024-03-05,expense,transport,1500,버스,
+2024-03-07,expense,food,4500,"커피, 디저트",cafe

@@ -11,6 +11,7 @@ update/budget/category 는 옵션 인자 방식이다. 옵션 표기는 모두 -
 from __future__ import annotations
 
 import argparse
+import calendar
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,13 @@ from .formatting import (
     render_transactions,
 )
 from .models import parse_amount, parse_date, parse_month, parse_tags, parse_type
-from .services import BudgetService, CategoryService, SearchFilter, TransactionService
+from .services import (
+    BudgetService,
+    CategoryService,
+    CsvService,
+    SearchFilter,
+    TransactionService,
+)
 from .storage import (
     DEFAULT_DATA_DIR,
     BudgetStore,
@@ -54,6 +61,7 @@ class App:
     transactions: TransactionService
     budget_service: BudgetService
     category_service: CategoryService
+    csv_service: CsvService
 
 
 def build_app(data_dir: Path) -> App:
@@ -86,6 +94,7 @@ def build_app(data_dir: Path) -> App:
         transactions=transactions,
         budget_service=BudgetService(repo, budgets),
         category_service=CategoryService(categories, repo),
+        csv_service=CsvService(repo, categories),
     )
 
 
@@ -279,6 +288,55 @@ def cmd_category(app: App, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def month_range(month: str) -> tuple[str, str]:
+    """'2024-02' -> ('2024-02-01', '2024-02-29'). 말일은 달마다 다르니 계산한다."""
+    year, mon = int(month[:4]), int(month[5:7])
+    last_day = calendar.monthrange(year, mon)[1]
+    return f"{month}-01", f"{month}-{last_day:02d}"
+
+
+def cmd_export(app: App, args: argparse.Namespace) -> int:
+    """조건에 맞는 거래를 CSV 로 내보낸다. 조건은 하나 이상 필수."""
+    if args.month:
+        date_from, date_to = month_range(parse_month(args.month))
+    elif args.date_from or args.date_to:
+        # 한쪽만 줘도 되게 비어 있는 쪽은 열어 둔다
+        date_from = parse_date(args.date_from) if args.date_from else None
+        date_to = parse_date(args.date_to) if args.date_to else None
+    else:
+        raise ValidationError(
+            "export 에는 기간 조건이 하나 이상 필요합니다.",
+            "예: export --out export.csv --month 2024-01 "
+            "또는 export --out export.csv --from 2024-01-01 --to 2024-01-31",
+        )
+
+    conditions = SearchFilter(
+        date_from=date_from,
+        date_to=date_to,
+        category=args.category,
+        type=parse_type(args.type) if args.type else None,
+    )
+    out = Path(args.out)
+    count = app.csv_service.export_csv(out, conditions)
+    print(f"[완료] {out} ({count} records)")
+    if count == 0:
+        print("[안내] 조건에 맞는 거래가 없어 헤더만 저장했습니다.")
+    return EXIT_OK
+
+
+def cmd_import(app: App, args: argparse.Namespace) -> int:
+    """CSV 를 읽어 거래를 일괄 등록한다."""
+    report = app.csv_service.import_csv(Path(args.source))
+    print(f"[완료] imported={report.imported}, skipped={report.skipped}")
+    for reason in report.reasons:
+        print(f"  - 건너뜀 {reason}")
+    if report.skipped > len(report.reasons):
+        print(f"  - 그 밖에 {report.skipped - len(report.reasons)}건 더 건너뜀")
+    if report.skipped and not report.imported:
+        print("[힌트] 카테고리가 등록돼 있는지, 날짜·금액 형식이 맞는지 확인하세요.")
+    return EXIT_OK
+
+
 # ------------------------------------------------------------- 명령어 정의
 
 
@@ -362,6 +420,21 @@ def build_parser() -> argparse.ArgumentParser:
         "action", choices=("add", "list", "remove"), help="add·remove 는 대화형으로 이름을 묻습니다"
     )
     p_category.set_defaults(handler=cmd_category)
+
+    p_export = sub.add_parser("export", help="조건에 맞는 거래를 CSV 로 내보내기")
+    p_export.add_argument("--out", required=True, metavar="파일", help="저장할 CSV 경로")
+    p_export.add_argument("--month", metavar="YYYY-MM", help="그 달 전체를 대상으로")
+    p_export.add_argument("--from", dest="date_from", metavar="YYYY-MM-DD", help="시작 날짜(포함)")
+    p_export.add_argument("--to", dest="date_to", metavar="YYYY-MM-DD", help="끝 날짜(포함)")
+    p_export.add_argument("--category", metavar="이름", help="카테고리로 더 좁히기")
+    p_export.add_argument("--type", choices=("income", "expense"), help="타입으로 더 좁히기")
+    p_export.set_defaults(handler=cmd_export)
+
+    p_import = sub.add_parser("import", help="CSV 에서 거래 일괄 등록")
+    p_import.add_argument(
+        "--from", dest="source", required=True, metavar="파일", help="읽어들일 CSV 경로"
+    )
+    p_import.set_defaults(handler=cmd_import)
 
     return parser
 

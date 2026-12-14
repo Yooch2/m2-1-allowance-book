@@ -8,12 +8,15 @@
 
 from __future__ import annotations
 
+import csv
 import itertools
-from collections.abc import Iterator
-from dataclasses import dataclass
+import os
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from .decorators import log_call, timed
-from .errors import ValidationError
+from .errors import NotFoundError, ValidationError
 from .models import (
     Transaction,
     parse_amount,
@@ -317,3 +320,130 @@ class CategoryService:
 
         self.categories.remove(clean)
         return moved
+
+
+@dataclass
+class ImportReport:
+    """import 결과. 한 줄이 잘못돼도 멈추지 않고 세어 둔다."""
+
+    imported: int = 0
+    skipped: int = 0
+    reasons: list[str] = field(default_factory=list)
+
+    MAX_REASONS = 10
+
+    def skip(self, line_no: int, reason: str) -> None:
+        self.skipped += 1
+        if len(self.reasons) < self.MAX_REASONS:
+            self.reasons.append(f"{line_no}번째 줄: {reason}")
+
+
+class CsvService:
+    """CSV 가져오기/내보내기.
+
+    저장 포맷은 JSONL 이지만, 주고받는 포맷은 CSV 로 고정돼 있다.
+    그 변환을 여기 한 곳에 모아 두어서, 스키마가 바뀌어도 다른 계층은 안 건드린다.
+    """
+
+    # 미션에서 고정한 최소 스키마 (UTF-8, 헤더 포함)
+    HEADER: tuple[str, ...] = ("date", "type", "category", "amount", "memo", "tags")
+    REQUIRED: tuple[str, ...] = ("date", "type", "category", "amount")
+
+    def __init__(self, repo: TransactionRepository, categories: CategoryStore) -> None:
+        self.repo = repo
+        self.categories = categories
+
+    @timed
+    @log_call
+    def import_csv(self, path: Path) -> ImportReport:
+        """CSV 를 읽어 거래로 등록한다.
+
+        한 줄이 규칙에 어긋나면 그 줄만 건너뛰고 사유를 모아 둔다.
+        10만 줄짜리 파일이어도 csv.DictReader 가 한 줄씩 내주고,
+        그 줄을 바로 저장소로 흘려보내므로 메모리에 쌓이지 않는다.
+        """
+        if not path.exists():
+            raise NotFoundError(
+                f"파일을 찾을 수 없습니다: {path}",
+                "경로를 확인하세요. 예: import --from ./samples/import_sample.csv",
+            )
+
+        report = ImportReport()
+        registered = set(self.categories.list())
+
+        # utf-8-sig 로 열어 엑셀이 붙이는 BOM 도 받아 준다
+        with path.open("r", encoding="utf-8-sig", newline="") as fp:
+            reader = csv.DictReader(fp)
+            self._check_header(reader.fieldnames, path)
+
+            def parsed() -> Iterator[Transaction]:
+                for line_no, row in enumerate(reader, start=2):  # 1번째 줄은 헤더
+                    try:
+                        yield self._row_to_transaction(row, registered)
+                        report.imported += 1
+                    except ValidationError as err:
+                        report.skip(line_no, err.reason)
+
+            self.repo.add_many(parsed())
+
+        return report
+
+    @timed
+    @log_call
+    def export_csv(self, path: Path, conditions: SearchFilter) -> int:
+        """조건에 맞는 거래를 CSV 로 저장하고 건수를 돌려준다.
+
+        최신순 스트림을 그대로 csv.writer 에 흘려보낸다.
+        여기서도 임시 파일에 먼저 쓰고 rename 으로 교체해, 내보내는 도중
+        프로그램이 멈춰도 기존 파일이 반쯤 덮인 채 남지 않는다.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        count = 0
+        try:
+            with tmp.open("w", encoding="utf-8", newline="") as fp:
+                writer = csv.writer(fp)
+                writer.writerow(self.HEADER)
+                for tx in self.repo.iter_latest():
+                    if not conditions.matches(tx):
+                        continue
+                    writer.writerow(
+                        [tx.date, tx.type, tx.category, tx.amount, tx.memo, ",".join(tx.tags)]
+                    )
+                    count += 1
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return count
+
+    def _check_header(self, fieldnames: Sequence[str] | None, path: Path) -> None:
+        """필수 컬럼이 다 있는지 본다."""
+        if not fieldnames:
+            raise ValidationError(
+                f"CSV 에 헤더가 없습니다: {path.name}",
+                f"첫 줄에 {','.join(self.HEADER)} 를 넣으세요.",
+            )
+        missing = [c for c in self.REQUIRED if c not in fieldnames]
+        if missing:
+            raise ValidationError(
+                f"CSV 에 필수 컬럼이 없습니다: {', '.join(missing)}",
+                f"헤더 예시: {','.join(self.HEADER)}",
+            )
+
+    def _row_to_transaction(self, row: dict[str, str], registered: set[str]) -> Transaction:
+        """CSV 한 줄을 거래로. 규칙에 어긋나면 ValidationError."""
+        category = (row.get("category") or "").strip()
+        if category not in registered:
+            raise ValidationError(
+                f"등록되지 않은 카테고리입니다: {category or '(빈 값)'}"
+            )
+        return Transaction(
+            id="",  # 실제 id 는 저장소가 이어서 매긴다
+            date=parse_date(row.get("date") or ""),
+            type=parse_type(row.get("type") or ""),
+            category=category,
+            amount=parse_amount(row.get("amount") or ""),
+            memo=(row.get("memo") or "").strip(),
+            tags=parse_tags(row.get("tags") or ""),
+        )

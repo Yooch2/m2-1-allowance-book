@@ -1,0 +1,6 @@
+date,type,category,amount,memo,tags
+2024-03-10,expense,food,9000,정상 한 건,meal
+2024-13-40,expense,food,9000,날짜가 틀림,
+2024-03-11,expense,없는카테고리,9000,카테고리 미등록,
+2024-03-12,expense,food,-500,금액이 음수,
+2024-03-13,수입,food,9000,타입이 틀림,
