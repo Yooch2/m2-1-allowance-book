@@ -18,7 +18,7 @@ from typing import Any
 
 from .decorators import handle_errors, setup_logging
 from .errors import EXIT_OK, AppError, ValidationError
-from .formatting import render_summary, render_transactions
+from .formatting import format_transaction, render_summary, render_transactions
 from .models import parse_amount, parse_date, parse_month, parse_tags, parse_type
 from .services import BudgetService, CategoryService, SearchFilter, TransactionService
 from .storage import (
@@ -187,6 +187,37 @@ def cmd_summary(app: App, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_update(app: App, args: argparse.Namespace) -> int:
+    """거래 수정. 옵션으로 준 필드만 바꾼다 (옵션 기반 방식으로 고정).
+
+    대화형 대신 옵션 기반을 택한 이유는 README 에 적어 두었다.
+    한 줄로 끝나고, 어떤 값이 무엇으로 바뀌었는지 명령 자체에 남는다.
+    """
+    before = app.repo.get(args.id)
+    after = app.transactions.update(
+        args.id,
+        date=args.date,
+        type=args.type,
+        category=args.category,
+        amount=args.amount,
+        memo=args.memo,
+        tags=args.tags,
+    )
+    print(f"[수정 완료] id={after.id}")
+    print(f"  변경 전: {format_transaction(before)}")
+    print(f"  변경 후: {format_transaction(after)}")
+    return EXIT_OK
+
+
+def cmd_delete(app: App, args: argparse.Namespace) -> int:
+    """거래 삭제. 지우기 전 내용을 한 번 보여준다."""
+    target = app.repo.get(args.id)
+    app.transactions.delete(args.id)
+    print(f"[삭제 완료] id={target.id}")
+    print(f"  삭제한 내역: {format_transaction(target)}")
+    return EXIT_OK
+
+
 # ------------------------------------------------------------- 명령어 정의
 
 
@@ -244,6 +275,20 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"지출 상위 카테고리 개수 (기본: {DEFAULT_TOP_N})",
     )
     p_summary.set_defaults(handler=cmd_summary)
+
+    p_update = sub.add_parser("update", help="거래 수정 (옵션 기반)")
+    p_update.add_argument("--id", required=True, metavar="TX-000001", help="수정할 거래 id")
+    p_update.add_argument("--date", metavar="YYYY-MM-DD", help="바꿀 날짜")
+    p_update.add_argument("--type", choices=("income", "expense"), help="바꿀 타입")
+    p_update.add_argument("--category", metavar="이름", help="바꿀 카테고리")
+    p_update.add_argument("--amount", metavar="금액", help="바꿀 금액 (양수)")
+    p_update.add_argument("--memo", metavar="문자열", help="바꿀 메모")
+    p_update.add_argument("--tags", metavar="a,b", help="바꿀 태그 (쉼표 구분, 빈 값이면 비움)")
+    p_update.set_defaults(handler=cmd_update)
+
+    p_delete = sub.add_parser("delete", help="거래 삭제")
+    p_delete.add_argument("--id", required=True, metavar="TX-000001", help="삭제할 거래 id")
+    p_delete.set_defaults(handler=cmd_delete)
 
     return parser
 
