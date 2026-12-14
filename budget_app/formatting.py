@@ -14,7 +14,7 @@ from __future__ import annotations
 import unicodedata
 from collections.abc import Iterable, Iterator
 
-from .models import Transaction
+from .models import Budget, Transaction
 from .services import MonthlySummary
 
 # (제목, 폭, 우측정렬 여부)
@@ -118,3 +118,26 @@ def render_summary(summary: MonthlySummary) -> Iterator[str]:
             yield f"{rank}) {pad(category, 12)} {pad(format_won(amount), 14, right=True)}"
     else:
         yield "지출 내역이 없습니다."
+
+
+def render_budgets(budgets: list[Budget]) -> Iterator[str]:
+    """예산 목록을 출력할 줄들로 바꾼다."""
+    if not budgets:
+        yield "[안내] 설정된 예산이 없습니다."
+        yield "[힌트] budget set --month 2024-01 --amount 500000"
+        return
+    yield f"{pad('월', 9)} | {pad('예산', 14, right=True)}"
+    yield f"{'-' * 9}-+-{'-' * 14}"
+    for budget in budgets:
+        yield f"{pad(budget.month, 9)} | {pad(format_won(budget.amount), 14, right=True)}"
+
+
+def render_categories(names: list[str]) -> Iterator[str]:
+    """카테고리 목록을 출력할 줄들로 바꾼다."""
+    if not names:
+        yield "[안내] 등록된 카테고리가 없습니다."
+        yield "[힌트] category add 로 먼저 등록하세요."
+        return
+    for name in names:
+        yield f"- {name}"
+    yield f"({len(names)}개)"

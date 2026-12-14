@@ -18,7 +18,14 @@ from typing import Any
 
 from .decorators import handle_errors, setup_logging
 from .errors import EXIT_OK, AppError, ValidationError
-from .formatting import format_transaction, render_summary, render_transactions
+from .formatting import (
+    format_transaction,
+    format_won,
+    render_budgets,
+    render_categories,
+    render_summary,
+    render_transactions,
+)
 from .models import parse_amount, parse_date, parse_month, parse_tags, parse_type
 from .services import BudgetService, CategoryService, SearchFilter, TransactionService
 from .storage import (
@@ -218,6 +225,60 @@ def cmd_delete(app: App, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_budget(app: App, args: argparse.Namespace) -> int:
+    """예산 설정(set)과 조회(list)."""
+    if args.action == "list":
+        emit(render_budgets(app.budgets.list()))
+        return EXIT_OK
+
+    # set
+    if not args.month or not args.amount:
+        raise ValidationError(
+            "budget set 에는 --month 와 --amount 가 모두 필요합니다.",
+            "예: budget set --month 2024-01 --amount 500000",
+        )
+    month = parse_month(args.month)
+    amount = app.budget_service.set_budget(month, args.amount)
+    print(f"[저장 완료] {month} 예산 {format_won(amount)}")
+    print(f"[안내] summary --month {month} 로 사용률을 확인할 수 있습니다.")
+    return EXIT_OK
+
+
+def cmd_category(app: App, args: argparse.Namespace) -> int:
+    """카테고리 추가/조회/삭제. 추가와 삭제는 대화형으로 이름을 받는다."""
+    if args.action == "list":
+        emit(render_categories(app.category_service.list()))
+        return EXIT_OK
+
+    if args.action == "add":
+        name = ask("카테고리명: ", str.strip)
+        saved = app.category_service.add(name)
+        print(f"[저장 완료] category={saved}")
+        return EXIT_OK
+
+    # remove - 쓰고 있는 거래가 있으면 옮길 곳을 묻는다
+    emit(render_categories(app.category_service.list()))
+    name = ask("삭제할 카테고리명: ", str.strip)
+    used = app.repo.count_in_category(name)
+
+    replace_with: str | None = None
+    if used:
+        print(f"[안내] '{name}' 을(를) 쓰는 거래가 {used}건 있습니다.")
+        print("[안내] 옮길 카테고리를 입력하면 그쪽으로 바꾼 뒤 삭제합니다.")
+        replace_with = ask(
+            "옮길 카테고리(엔터를 누르면 삭제 취소): ", str.strip, allow_empty=True, default=""
+        )
+        if not replace_with:
+            print("[취소] 삭제하지 않았습니다.")
+            return EXIT_OK
+
+    moved = app.category_service.remove(name, replace_with=replace_with)
+    print(f"[삭제 완료] category={name}")
+    if moved:
+        print(f"[안내] 거래 {moved}건을 '{replace_with}' 로 옮겼습니다.")
+    return EXIT_OK
+
+
 # ------------------------------------------------------------- 명령어 정의
 
 
@@ -289,6 +350,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_delete = sub.add_parser("delete", help="거래 삭제")
     p_delete.add_argument("--id", required=True, metavar="TX-000001", help="삭제할 거래 id")
     p_delete.set_defaults(handler=cmd_delete)
+
+    p_budget = sub.add_parser("budget", help="월 예산 설정/조회")
+    p_budget.add_argument("action", choices=("set", "list"), help="set=설정, list=조회")
+    p_budget.add_argument("--month", metavar="YYYY-MM", help="예산을 설정할 달 (set 에 필요)")
+    p_budget.add_argument("--amount", metavar="금액", help="예산 금액 (set 에 필요, 양수)")
+    p_budget.set_defaults(handler=cmd_budget)
+
+    p_category = sub.add_parser("category", help="카테고리 추가/조회/삭제")
+    p_category.add_argument(
+        "action", choices=("add", "list", "remove"), help="add·remove 는 대화형으로 이름을 묻습니다"
+    )
+    p_category.set_defaults(handler=cmd_category)
 
     return parser
 
