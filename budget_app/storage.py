@@ -20,8 +20,9 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from .decorators import log, timed
-from .errors import AppError, ValidationError
+from .decorators import log, log_call, timed
+from .errors import AppError, NotFoundError, ValidationError
+from .models import Transaction
 
 DEFAULT_DATA_DIR = Path("./data")
 DEFAULT_CATEGORIES: tuple[str, ...] = ("food", "transport", "rent", "etc")
@@ -186,3 +187,106 @@ class CategoryStore:
         if len(clean) > 30:
             raise ValidationError("카테고리명은 30자까지 가능합니다.", f"입력 길이: {len(clean)}자")
         return clean
+
+
+# ------------------------------------------------------------- 거래 내역
+
+ID_PREFIX = "TX-"
+ID_WIDTH = 6
+
+
+def format_tx_id(number: int) -> str:
+    """12 -> 'TX-000012'."""
+    return f"{ID_PREFIX}{number:0{ID_WIDTH}d}"
+
+
+def parse_tx_id_number(tx_id: str) -> int:
+    """'TX-000012' -> 12. 규칙에 안 맞으면 0."""
+    if not tx_id.startswith(ID_PREFIX):
+        return 0
+    try:
+        return int(tx_id[len(ID_PREFIX) :])
+    except ValueError:
+        return 0
+
+
+class TransactionRepository:
+    """거래 내역 저장소. data/transactions.jsonl 담당.
+
+    추가는 파일 끝에 덧붙이기만 하므로, 파일 순서가 곧 등록 순서다.
+    그래서 '최신순'은 정렬이 아니라 역순 읽기로 얻는다.
+    """
+
+    FILENAME = "transactions.jsonl"
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir
+        self.path = data_dir / self.FILENAME
+
+    def ensure_initialized(self) -> bool:
+        """저장 파일이 없으면 빈 파일로 만들어 둔다."""
+        if self.path.exists():
+            return False
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.touch()
+        return True
+
+    def next_id(self) -> str:
+        """다음 거래 id.
+
+        마지막 줄 하나만 읽으면 되므로, 파일이 아무리 커도 비용이 같다.
+        """
+        for row in iter_jsonl_reverse(self.path):
+            number = parse_tx_id_number(str(row.get("id", "")))
+            if number:
+                return format_tx_id(number + 1)
+        return format_tx_id(1)
+
+    @log_call
+    def add(self, tx: Transaction) -> Transaction:
+        """거래 한 건 추가. 파일 끝에 한 줄 덧붙인다."""
+        append_jsonl(self.path, tx.to_dict())
+        return tx
+
+    @timed
+    @log_call
+    def add_many(self, transactions: Iterable[Transaction]) -> int:
+        """여러 건을 한 번에 추가한다 (import 용).
+
+        id 는 여기서 이어서 매긴다. 건마다 next_id() 를 부르면
+        그때마다 파일을 다시 열게 되므로 번호만 1씩 올려 쓴다.
+        """
+        number = parse_tx_id_number(self.next_id())
+        count = 0
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as fp:
+            for tx in transactions:
+                tx.id = format_tx_id(number)
+                fp.write(json.dumps(tx.to_dict(), ensure_ascii=False) + "\n")
+                number += 1
+                count += 1
+        return count
+
+    def iter_latest(self) -> Iterator[Transaction]:
+        """최신순(= 최근 등록순)으로 거래를 하나씩 넘긴다."""
+        for row in iter_jsonl_reverse(self.path):
+            yield Transaction.from_dict(row)
+
+    def iter_all(self) -> Iterator[Transaction]:
+        """등록된 순서대로 거래를 하나씩 넘긴다 (요약 집계용)."""
+        for row in iter_jsonl(self.path):
+            yield Transaction.from_dict(row)
+
+    def get(self, tx_id: str) -> Transaction:
+        """id 로 한 건 찾기. 없으면 NotFoundError."""
+        for tx in self.iter_latest():
+            if tx.id == tx_id:
+                return tx
+        raise NotFoundError(
+            f"없는 데이터입니다: id={tx_id}",
+            "list 명령으로 존재하는 id 를 먼저 확인하세요.",
+        )
+
+    def count_in_category(self, category: str) -> int:
+        """해당 카테고리를 쓰는 거래 건수 (카테고리 삭제 전 확인용)."""
+        return sum(1 for tx in self.iter_all() if tx.category == category)
