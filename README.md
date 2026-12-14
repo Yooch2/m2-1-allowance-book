@@ -306,7 +306,7 @@ $ python -m budget_app category remove
 | 옮길 곳이 삭제할 카테고리와 같다 | 거부 | 그대로 |
 | 대화형에서 엔터만 침 | 취소 (종료 코드 0) | 그대로 |
 
-거래를 옮기는 건 `rename_category()` (`storage.py 296`)가 하고, 여기서도 임시 파일에
+거래를 옮기는 건 `rename_category()` (`storage.py 364`)가 하고, 여기서도 임시 파일에
 쓰고 교체한다. 옮기다 멈춰도 절반만 바뀐 파일은 안 생긴다.
 
 판단 자체는 서비스 계층에 있다 — `CategoryService.remove()` (`services.py 293`).
@@ -770,7 +770,7 @@ python tools/bench_streaming.py 500000
 둘 다 debug 로그라 여기선 차이가 없지만, 순서가 결과를 바꾼다는 건 알고 붙였다.
 
 ```python
-# storage.py 317
+# storage.py 386
 @timed          # ← 바깥
 @log_call       # ← 안쪽
 def replace(self, tx_id: str, updated: Transaction) -> None:
@@ -818,7 +818,7 @@ def latest(self, limit: int | None = None) -> Iterator[Transaction]:
 쓰려는 순간 에디터가 경고를 띄웠다. 그래서 분기를 넣었다.
 
 ```python
-# storage.py 397 — "없을 수도 있다"를 타입으로 못 박았다
+# storage.py 469 — "없을 수도 있다"를 타입으로 못 박았다
 def get(self, month: str) -> Budget | None:
     for budget in self.list():
         if budget.month == month:
@@ -848,7 +848,7 @@ budget=budget.amount if budget else None,
 보여줘야 해서 두 번 쓴다. 그래서 일부러 제너레이터가 아니라 `list[str]` 로 받는다.
 
 ```python
-# storage.py 157 — 두 번 봐야 하니까 리스트로
+# storage.py 215 — 두 번 봐야 하니까 리스트로
 def list(self) -> list[str]:
     return [str(row["name"]) for row in iter_jsonl(self.path) if "name" in row]
 ```
@@ -883,8 +883,15 @@ class Transaction:
 python -m unittest discover -s tests -v
 ```
 
-표준 `unittest` 만 쓴다. 40개가 돈다.
+표준 `unittest` 만 쓴다. 43개가 돈다.
 
 입력 검증, 역순 스트리밍(블록 경계 포함), 쓰기 실패 시 원본 보존, CRUD, 검색 조건,
 월별 집계와 예산 초과, 카테고리 삭제 정책, CSV 왕복, 반복 내역 중복 방지,
 한글 열 맞춤, 그리고 CLI 종료 코드까지 본다.
+
+동시 쓰기 테스트 3개(`ConcurrencyTest`)는 **락을 꺼 보면 전부 실패한다.**
+직접 확인하려면 `storage.py` 의 `import fcntl` 을 `fcntl = None` 로 바꾸고 돌려 보면 된다.
+
+```bash
+python -m unittest tests.test_budget_app.ConcurrencyTest -v
+```
