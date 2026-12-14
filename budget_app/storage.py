@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from collections.abc import Iterable, Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -402,3 +404,33 @@ class BudgetStore:
     def list(self) -> list[Budget]:
         """저장된 예산 전부. 보통 열두어 줄이라 목록으로 받아도 부담이 없다."""
         return [Budget.from_dict(row) for row in iter_jsonl(self.path) if "month" in row]
+
+
+# ------------------------------------------------------------- 백업
+
+
+BACKUP_DIRNAME = "backups"
+
+
+@timed
+@log_call
+def backup_data_dir(data_dir: Path) -> tuple[Path, list[str]]:
+    """저장 파일을 타임스탬프 폴더로 복사하고 (폴더, 파일목록)을 돌려준다.
+
+    update/delete 는 파일을 통째로 다시 쓰기 때문에, 잘못 지운 걸 되돌리려면
+    그 전 상태가 어딘가 남아 있어야 한다. 그래서 운영 안전장치로 백업을 둔다.
+    copy2 를 쓰면 수정 시각까지 따라와서 언제 적 데이터인지 알아보기 쉽다.
+    """
+    sources = sorted(p for p in data_dir.glob("*.jsonl") if p.is_file())
+    if not sources:
+        raise AppError(
+            f"백업할 저장 파일이 없습니다: {data_dir}",
+            "add 명령으로 거래를 먼저 등록하거나 --data-dir 경로를 확인하세요.",
+        )
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = data_dir / BACKUP_DIRNAME / stamp
+    target.mkdir(parents=True, exist_ok=True)
+    for source in sources:
+        shutil.copy2(source, target / source.name)
+    return target, [p.name for p in sources]

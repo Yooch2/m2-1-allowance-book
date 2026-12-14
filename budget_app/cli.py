@@ -40,6 +40,7 @@ from .storage import (
     BudgetStore,
     CategoryStore,
     TransactionRepository,
+    backup_data_dir,
 )
 
 DEFAULT_LIST_LIMIT = 10
@@ -337,6 +338,16 @@ def cmd_import(app: App, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_backup(app: App, args: argparse.Namespace) -> int:
+    """저장 파일을 타임스탬프 폴더로 복사해 둔다."""
+    target, names = backup_data_dir(app.data_dir)
+    print(f"[완료] 백업 {len(names)}개 파일 -> {target}")
+    for name in names:
+        print(f"  - {name}")
+    print("[안내] 되돌리려면 이 폴더의 파일을 저장 폴더로 덮어쓰면 됩니다.")
+    return EXIT_OK
+
+
 # ------------------------------------------------------------- 명령어 정의
 
 
@@ -435,6 +446,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--from", dest="source", required=True, metavar="파일", help="읽어들일 CSV 경로"
     )
     p_import.set_defaults(handler=cmd_import)
+
+    p_backup = sub.add_parser("backup", help="저장 파일을 타임스탬프 폴더로 백업")
+    p_backup.set_defaults(handler=cmd_backup)
 
     return parser
 
