@@ -26,7 +26,14 @@ from budget_app.errors import NotFoundError, ValidationError  # noqa: E402
 from budget_app.formatting import display_width, pad, render_transactions  # noqa: E402
 from budget_app.models import Transaction  # noqa: E402
 from budget_app.services import SearchFilter, TransactionService  # noqa: E402
-from budget_app.storage import CategoryStore, TransactionRepository, data_lock  # noqa: E402
+from budget_app.storage import (  # noqa: E402
+    CategoryStore,
+    TransactionRepository,
+    backup_data_dir,
+    data_lock,
+    list_backups,
+    restore_data_dir,
+)
 
 
 class ValidationTest(unittest.TestCase):
@@ -383,6 +390,70 @@ class ConcurrencyTest(AppTestCase):
         memos = [tx.memo for tx in self.app.repo.iter_all()]
         self.assertIn("틈에 끼어든 내역", memos, "재작성 도중에 추가한 줄이 사라졌다")
         self.assertEqual(len(memos), 30, "삭제 1건 + 추가 1건이면 건수가 그대로여야 한다")
+
+
+class BackupRestoreTest(AppTestCase):
+    """백업과 복원 (보너스 1: 파일 처리 + 운영 안전장치)."""
+
+    def test_폴더명과_파일명_양쪽에_타임스탬프가_붙는다(self) -> None:
+        self.add("2024-01-15", "expense", "food", 15000, memo="중요한 내역")
+        target, names = backup_data_dir(self.dir)
+
+        self.assertRegex(target.name, r"^\d{8}-\d{6}")
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIn(target.name, name, f"파일명에 타임스탬프가 없다: {name}")
+        self.assertIn(f"transactions-{target.name}.jsonl", names)
+
+    def test_같은_초에_두_번_백업해도_덮어쓰지_않는다(self) -> None:
+        """초 단위라 이름이 겹친다. 덮어쓰면 되돌릴 자리가 사라진다."""
+        self.add("2024-01-15", "expense", "food", 15000)
+        first, _ = backup_data_dir(self.dir)
+        second, _ = backup_data_dir(self.dir)
+
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.is_dir() and second.is_dir())
+        self.assertEqual(len(list_backups(self.dir)), 2)
+
+    def test_되돌리면_지운_거래가_살아난다(self) -> None:
+        self.add("2024-01-15", "expense", "food", 15000, memo="중요한 내역")
+        backup_data_dir(self.dir)
+        self.app.transactions.delete("TX-000001")
+        self.assertEqual(sum(1 for _ in self.app.repo.iter_all()), 0)
+
+        restore_data_dir(self.dir)
+
+        memos = [tx.memo for tx in self.app.repo.iter_all()]
+        self.assertEqual(memos, ["중요한 내역"])
+
+    def test_되돌리기_직전_상태도_백업해_둔다(self) -> None:
+        """엉뚱한 시점으로 되돌렸을 때 돌아올 자리가 있어야 한다."""
+        self.add("2024-01-15", "expense", "food", 15000, memo="처음")
+        old_point, _ = backup_data_dir(self.dir)
+        self.add("2024-01-16", "expense", "food", 20000, memo="나중")
+
+        _, _, safety = restore_data_dir(self.dir, old_point.name)
+        self.assertEqual([tx.memo for tx in self.app.repo.iter_all()], ["처음"])
+
+        # 복원을 취소하면 '나중' 이 다시 보인다
+        restore_data_dir(self.dir, safety.name)
+        self.assertEqual([tx.memo for tx in self.app.repo.iter_all()], ["처음", "나중"])
+
+    def test_없는_시점이나_백업_자체가_없으면_오류다(self) -> None:
+        self.add("2024-01-15", "expense", "food", 15000)
+        with self.assertRaises(NotFoundError):
+            restore_data_dir(self.dir)  # 아직 백업이 하나도 없다
+
+        backup_data_dir(self.dir)
+        with self.assertRaises(NotFoundError):
+            restore_data_dir(self.dir, "19990101-000000")
+
+    def test_복원한_파일은_타임스탬프가_떼진_이름이다(self) -> None:
+        self.add("2024-01-15", "expense", "food", 15000)
+        backup_data_dir(self.dir)
+        _, restored, _ = restore_data_dir(self.dir)
+        self.assertIn("transactions.jsonl", restored)
+        self.assertTrue((self.dir / "transactions.jsonl").exists())
 
 
 class FormattingTest(unittest.TestCase):
