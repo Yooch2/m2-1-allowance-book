@@ -44,6 +44,8 @@ from .storage import (
     RecurringStore,
     TransactionRepository,
     backup_data_dir,
+    list_backups,
+    restore_data_dir,
 )
 
 DEFAULT_LIST_LIMIT = 10
@@ -354,7 +356,30 @@ def cmd_backup(app: App, args: argparse.Namespace) -> int:
     print(f"[완료] 백업 {len(names)}개 파일 -> {target}")
     for name in names:
         print(f"  - {name}")
-    print("[안내] 되돌리려면 이 폴더의 파일을 저장 폴더로 덮어쓰면 됩니다.")
+    print(f"[안내] 되돌리려면 restore --at {target.name}")
+    return EXIT_OK
+
+
+def cmd_restore(app: App, args: argparse.Namespace) -> int:
+    """백업을 저장 폴더로 되돌린다. --list 면 목록만 보여준다."""
+    if args.list_only:
+        backups = list_backups(app.data_dir)
+        if not backups:
+            print("[안내] 백업이 없습니다.")
+            print("[힌트] backup 명령으로 먼저 만드세요.")
+            return EXIT_OK
+        print(f"저장된 백업 {len(backups)}개 (오래된 것부터)")
+        for stamp, count in backups:
+            print(f"  {stamp}  파일 {count}개")
+        print(f"[안내] 되돌리려면 restore --at {backups[-1][0]}")
+        return EXIT_OK
+
+    stamp, restored, safety = restore_data_dir(app.data_dir, args.at)
+    print(f"[완료] {stamp} 시점으로 되돌렸습니다 ({len(restored)}개 파일)")
+    for name in restored:
+        print(f"  - {name}")
+    print(f"[안내] 되돌리기 직전 상태는 {safety.name} 으로 백업해 두었습니다.")
+    print(f"[안내] 이 복원을 취소하려면 restore --at {safety.name}")
     return EXIT_OK
 
 
@@ -507,6 +532,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup = sub.add_parser("backup", help="저장 파일을 타임스탬프 폴더로 백업")
     p_backup.set_defaults(handler=cmd_backup)
 
+    p_restore = sub.add_parser("restore", help="백업을 되돌리기")
+    p_restore.add_argument(
+        "--at", metavar="YYYYMMDD-HHMMSS", help="되돌릴 시점 (생략하면 가장 최근 백업)"
+    )
+    p_restore.add_argument(
+        "--list", dest="list_only", action="store_true", help="저장된 백업 목록만 보기"
+    )
+    p_restore.set_defaults(handler=cmd_restore)
 
     p_recurring = sub.add_parser("recurring", help="반복 내역(월급·월세) 등록과 적용")
     p_recurring.add_argument(

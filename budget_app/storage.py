@@ -550,6 +550,55 @@ def backup_data_dir(data_dir: Path) -> tuple[Path, list[str]]:
         return target, saved
 
 
+def list_backups(data_dir: Path) -> list[tuple[str, int]]:
+    """백업 목록을 (타임스탬프, 파일 수)로. 오래된 것부터."""
+    backups = data_dir / BACKUP_DIRNAME
+    if not backups.is_dir():
+        return []
+    return [
+        (folder.name, len(list(folder.glob("*.jsonl"))))
+        for folder in sorted(folder for folder in backups.iterdir() if folder.is_dir())
+    ]
+
+
+@timed
+@log_call
+def restore_data_dir(data_dir: Path, stamp: str | None = None) -> tuple[str, list[str], Path]:
+    """백업을 저장 폴더로 되돌린다. stamp 를 안 주면 가장 최근 백업.
+
+    파일 이름에 붙은 타임스탬프를 떼면서 복사한다. 그래서 복원한 파일은
+    프로그램이 바로 읽을 수 있는 이름(transactions.jsonl)이 된다.
+
+    되돌리기 전에 **지금 상태를 먼저 백업한다.** 엉뚱한 시점으로 되돌렸을 때
+    돌아올 자리가 없으면 안 되기 때문이다. 돌려주는 값의 세 번째가 그 백업 폴더다.
+    """
+    available = list_backups(data_dir)
+    if not available:
+        raise NotFoundError(
+            f"되돌릴 백업이 없습니다: {data_dir / BACKUP_DIRNAME}",
+            "backup 명령으로 먼저 백업을 만드세요.",
+        )
+
+    chosen = stamp or available[-1][0]
+    if chosen not in {name for name, _ in available}:
+        raise NotFoundError(
+            f"그 시점의 백업이 없습니다: {chosen}",
+            "restore --list 로 있는 백업을 확인하세요.",
+        )
+
+    # 되돌리기 전에 현재 상태를 남겨 둔다 (restore 자체를 되돌릴 수 있게)
+    safety, _ = backup_data_dir(data_dir)
+
+    source_dir = data_dir / BACKUP_DIRNAME / chosen
+    with data_lock(data_dir):
+        restored: list[str] = []
+        for source in sorted(source_dir.glob("*.jsonl")):
+            original = strip_stamp(source.name, chosen)
+            shutil.copy2(source, data_dir / original)
+            restored.append(original)
+    return chosen, restored, safety
+
+
 # ------------------------------------------------------------- 반복 내역
 
 
