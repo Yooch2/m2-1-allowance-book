@@ -65,8 +65,10 @@ $ python -m budget_app summary --month 2024-01
 $ python -m budget_app export --out backup.csv --month 2024-01
 $ python -m budget_app import --from backup.csv
 
-# 5. 백업을 뜬다
+# 5. 백업을 뜨고, 필요하면 되돌린다
 $ python -m budget_app backup
+$ python -m budget_app restore --list
+$ python -m budget_app restore
 ```
 
 ### 껐다 켜도 남아 있다
@@ -130,7 +132,8 @@ data/
 ├── recurring.jsonl      반복 내역 규칙
 ├── .lock                쓰기 중복을 막는 락 파일 (내용 없음)
 └── backups/             backup 명령으로 만든 사본
-    └── 20261214-225037/
+    └── 20261215-213643/
+        └── transactions-20261215-213643.jsonl
 ```
 
 JSONL 은 한 줄이 JSON 하나다. 실제로 들어가는 모양:
@@ -159,6 +162,7 @@ JSONL 은 한 줄이 JSON 하나다. 실제로 들어가는 모양:
 | `export` | 옵션 | 조건에 맞는 거래를 CSV 로 |
 | `import` | 옵션 | CSV 를 거래로 |
 | `backup` | — | 저장 파일 사본 만들기 |
+| `restore` | 옵션 | 백업 시점으로 되돌리기 |
 | `recurring add/list/remove/apply` | add·remove 는 대화형, apply 는 옵션 | 반복 내역 |
 
 > **`update` 는 옵션 기반으로 고정했다.** 미션에서 둘 중 하나를 골라 문서에 못 박으라고 해서
@@ -399,50 +403,105 @@ export 한 파일을 그대로 import 해도 값이 그대로 돌아온다 (테�
 - `samples/import_sample.csv` — 정상 4건
 - `samples/import_broken.csv` — 일부러 틀린 줄을 섞어 둔 것
 
-### backup / recurring — 보너스 기능
+## 보너스 과제 4가지
+
+미션 5절의 보너스는 선택이지만 **네 개 다 구현했다.** 각각 무엇을 요구했고, 어디에
+구현했고, 어떻게 확인하는지 차례로 적는다.
+
+| # | 미션이 요구한 것 | 구현 위치 | 확인 명령 |
+| --- | --- | --- | --- |
+| 1 | `backup` 실행 시 **타임스탬프가 포함된 백업 파일** 생성 | `storage.py` `backup_data_dir()` | `backup`, `restore` |
+| 2 | 반복되는 내역을 **등록**하고 **특정 월에 자동 생성** | `storage.py` `RecurringStore`<br>`services.py` `RecurringService` | `recurring` |
+| 3 | **외부 라이브러리 없이** 문자열 정렬로 가독성 개선 | `formatting.py` (별도 모듈) | 모든 조회 명령 |
+| 4 | update/delete 시 **임시 파일에 쓰고 rename 으로 교체** | `storage.py` `write_jsonl_atomic()` | `update`, `delete` |
+
+---
+
+### 보너스 1 — 백업과 복원
+
+> 배움 포인트: 파일 처리 + 운영 안전장치(복구 가능성)
+
+**타임스탬프는 폴더 이름과 파일 이름 양쪽에 붙는다.**
 
 ```
 $ python -m budget_app backup
-[완료] 백업 4개 파일 -> data/backups/20261214-225037
+[완료] 백업 4개 파일 -> data/backups/20261215-213643
+  - budgets-20261215-213643.jsonl
+  - categories-20261215-213643.jsonl
+  - recurring-20261215-213643.jsonl
+  - transactions-20261215-213643.jsonl
+[안내] 되돌리려면 restore --at 20261215-213643
+```
+
+폴더에만 넣으면 파일을 다른 데로 옮겼을 때 언제 적 백업인지 알 수 없고, 파일에만 넣으면
+한 시점의 파일 네 개가 흩어진다. 둘 다 넣으면 **폴더째 되돌리기도 쉽고, 파일 하나만
+떼어 놔도 날짜가 따라다닌다.**
+
+**실제로 되돌려 보기** — 실수로 지운 걸 살리는 흐름이다.
+
+```bash
+$ python -m budget_app backup
+[완료] 백업 4개 파일 -> data/backups/20261215-213643
+
+$ python -m budget_app delete --id TX-000001      # 실수로 지웠다 치고
+[삭제 완료] id=TX-000001
+$ python -m budget_app list
+[안내] 조건에 맞는 거래가 없습니다.
+
+$ python -m budget_app restore                    # 가장 최근 백업으로
+[완료] 20261215-213643 시점으로 되돌렸습니다 (4개 파일)
   - budgets.jsonl
   - categories.jsonl
   - recurring.jsonl
   - transactions.jsonl
-[안내] 되돌리려면 이 폴더의 파일을 저장 폴더로 덮어쓰면 됩니다.
-```
-
-타임스탬프는 **폴더 이름**에 붙는다. 한 시점의 파일 4개가 한 폴더에 모이기 때문에
-되돌릴 때 폴더째 복사하면 된다.
-
-**실제로 되돌려 보기**
-
-```bash
-$ python -m budget_app backup
-[완료] 백업 4개 파일 -> data/backups/20261214-230147
-
-$ python -m budget_app delete --id TX-000001      # 실수로 지웠다 치고
-[삭제 완료] id=TX-000001
+[안내] 되돌리기 직전 상태는 20261215-213644 으로 백업해 두었습니다.
+[안내] 이 복원을 취소하려면 restore --at 20261215-213644
 
 $ python -m budget_app list
-[안내] 조건에 맞는 거래가 없습니다.
-
-$ cp data/backups/20261214-230147/*.jsonl data/   # 되돌린다
-$ python -m budget_app list
-TX-000001 | 2024-01-10 | expense | food |  15,000원 | 중요한내역
-(1건)
+TX-000001 | 2024-01-10 | expense | food | 15,000원 | 중요한 내역 #meal
 ```
 
-거래만 되돌리고 싶으면 그 파일 하나만 복사하면 된다.
+복원한 파일은 **이름에서 타임스탬프를 떼고** 복사되므로 프로그램이 바로 읽는다.
+
+**되돌리기 전에 지금 상태를 먼저 백업한다.** 엉뚱한 시점으로 되돌렸을 때 돌아올 자리가
+없으면 안 되기 때문이다. 그래서 `restore` 를 한 번 더 쓰면 복원 자체를 취소할 수 있다.
 
 ```bash
-$ cp data/backups/20261214-230147/transactions.jsonl data/
+$ python -m budget_app restore --list
+저장된 백업 2개 (오래된 것부터)
+  20261215-213643  파일 4개
+  20261215-213644  파일 4개
+[안내] 되돌리려면 restore --at 20261215-213644
+
+$ python -m budget_app restore --at 20261215-213643   # 특정 시점으로
 ```
 
-`restore` 명령은 **만들지 않았다.** 복사 한 줄이면 되는데 명령을 늘리면,
-"어느 시점으로 되돌릴지" 고르는 화면까지 붙어야 해서 범위를 넘는다고 봤다.
-`update`/`delete` 전에 `backup` 을 한 번 뜨는 습관이면 충분하다.
+| 옵션 | 하는 일 |
+| --- | --- |
+| `restore` | 가장 최근 백업으로 되돌린다 |
+| `restore --at YYYYMMDD-HHMMSS` | 그 시점으로 되돌린다 |
+| `restore --list` | 저장된 백업 목록만 본다 |
+
+**같은 초에 두 번 백업하면?** 이름이 겹친다. 그대로 덮어쓰면 **되돌릴 백업이 그 자리에서
+사라진다** — 실제로 `restore` 가 직전 상태를 백업할 때 그 일이 났었다. 그래서 이미 있으면
+`-2`, `-3` 을 붙인다 (`unique_stamp()`).
+
+```bash
+$ python -m budget_app backup; python -m budget_app backup
+[완료] 백업 4개 파일 -> data/backups/20261215-213438
+[완료] 백업 4개 파일 -> data/backups/20261215-213438-2
+```
+
+백업은 **락을 잡고 복사한다.** 쓰기 도중에 복사하면 파일마다 시점이 어긋난다.
+
+---
+
+### 보너스 2 — 반복 내역
+
+> 배움 포인트: 규칙 기반 데이터 생성 + 예외 처리
 
 월급·월세처럼 매달 같은 날 같은 금액이 오가는 내역은 규칙으로 등록해 두고 달마다 한 번에 넣는다.
+규칙은 **네 번째 저장 파일**(`recurring.jsonl`)에 따로 쌓인다.
 
 ```
 $ python -m budget_app recurring add
@@ -453,14 +512,15 @@ $ python -m budget_app recurring add
 메모(선택): 월급
 태그(쉼표로 구분, 없으면 엔터): fixed
 [저장 완료] id=RC-001 (매달 25일)
+[안내] recurring apply --month YYYY-MM 로 그 달에 반영합니다.
 
 $ python -m budget_app recurring apply --month 2024-04
 [완료] created=1, skipped=0
-  + TX-000017 | 2024-04-25 | income  | salary       |    2,500,000원 | 월급 #fixed #RC-001
+  + TX-000002 | 2024-04-25 | income  | salary       |    2,500,000원 | 월급 #fixed #RC-001
 ```
 
-같은 달에 두 번 적용해도 거래가 중복되지 않는다. 만들어진 거래에 규칙 id(`RC-001`)를
-태그로 달아 두고, 적용 전에 그 달 거래의 태그를 확인하기 때문이다.
+**같은 달에 두 번 적용해도 중복되지 않는다.** 만들어진 거래에 규칙 id(`RC-001`)를 태그로
+달아 두고, 적용 전에 그 달 거래의 태그를 한 번 훑어 이미 있는 규칙은 건너뛴다.
 
 ```
 $ python -m budget_app recurring apply --month 2024-04
@@ -468,8 +528,121 @@ $ python -m budget_app recurring apply --month 2024-04
   - 건너뜀 RC-001: 이 달에 이미 적용돼 있습니다
 ```
 
-일자를 1~28 로 제한한 건 2월에도 있는 날짜만 쓰려고 그랬다. 31일로 규칙을 만들면
-2월에 적용할 수 없다.
+**예외 처리** — 규칙 하나가 잘못돼도 나머지는 만든다. 예를 들어 규칙이 쓰던 카테고리를
+지운 뒤 적용하면, 그 규칙만 건너뛰고 이유를 알려준다.
+
+```
+$ python -m budget_app recurring apply --month 2024-07
+[완료] created=1, skipped=1
+  + TX-000007 | 2024-07-05 | expense | rent | 500,000원 | 월세 #RC-002
+  - 건너뜀 RC-001: 등록되지 않은 카테고리입니다: salary
+```
+
+| 명령 | 입력 방식 | 하는 일 |
+| --- | --- | --- |
+| `recurring add` | 대화형 | 규칙 등록 |
+| `recurring list` | — | 등록된 규칙 보기 |
+| `recurring remove` | 대화형 | 규칙 삭제 |
+| `recurring apply --month YYYY-MM` | 옵션 | 그 달에 반영 |
+
+일자를 **1~28 로 제한한 건 2월에도 있는 날짜만 쓰려고** 그랬다. 31일로 규칙을 만들면
+2월에 적용할 수 없다. 검증은 거래와 같은 함수(`parse_day`, `parse_type`, `parse_amount`)를 쓴다.
+
+---
+
+### 보너스 3 — 테이블 정렬
+
+> 배움 포인트: 콘솔 UX + 포맷터 분리
+
+출력 포맷은 `formatting.py` 로 **따로 떼어 뒀다.** 저장소도 서비스도 화면 문구를 만들지 않는다.
+
+```
+$ python -m budget_app list --limit 3
+ID        | 날짜       | 타입    | 카테고리     |           금액 | 메모
+----------+------------+---------+--------------+----------------+-----
+TX-000002 | 2024-04-25 | income  | salary       |    2,500,000원 | 월급 #fixed #RC-001
+TX-000001 | 2024-01-10 | expense | food         |       15,000원 | 중요한 내역 #meal
+(2건)
+```
+
+**한글은 터미널에서 두 칸을 쓴다.** `len()` 으로 세면 한글이 섞인 열이 어긋나기 때문에,
+글자마다 동아시아 문자 폭을 확인해 실제 칸 수로 계산한다.
+
+```python
+# formatting.py
+def display_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+```
+
+`unicodedata` 는 표준 라이브러리다. **외부 라이브러리는 하나도 쓰지 않는다** — 패키지 전체가
+쓰는 모듈을 세어 보면 21개 전부 표준이다.
+
+```bash
+$ python -c "
+import ast, pathlib, sys
+mods = set()
+for f in pathlib.Path('budget_app').glob('*.py'):
+    for n in ast.walk(ast.parse(f.read_text())):
+        if isinstance(n, ast.Import): mods.update(a.name.split('.')[0] for a in n.names)
+        elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module: mods.add(n.module.split('.')[0])
+print(sorted(m for m in mods if m not in sys.stdlib_module_names) or '외부 의존 없음')"
+외부 의존 없음
+```
+
+열 폭은 **고정값**이다. 데이터에 맞춰 늘리려면 모든 행을 먼저 모아 봐야 하는데,
+그러면 `list`/`search` 의 제너레이터 스트리밍이 깨진다. 고정 폭이면 거래 한 건을 읽는
+즉시 한 줄을 출력할 수 있다.
+
+---
+
+### 보너스 4 — 저장 원자성
+
+> 배움 포인트: 파일 기반 트랜잭션/원자성 사고
+
+미션은 `update`/`delete` 만 요구했지만, **쓰기 경로 전부**에 적용했다.
+
+| 적용한 곳 | 무엇을 다시 쓰나 |
+| --- | --- |
+| `replace()` / `delete()` | 거래 수정·삭제 (미션 요구) |
+| `rename_category()` | 카테고리를 옮기며 거래 전체 |
+| `BudgetStore.set()` | 월 예산 (한 달에 하나뿐이라 덮어쓰기) |
+| `CategoryStore.remove()` | 카테고리 목록 |
+| `CsvService.export_csv()` | 내보내는 CSV |
+
+```python
+# storage.py write_jsonl_atomic()
+tmp = path.with_name(path.name + ".tmp")
+with tmp.open("w", encoding="utf-8") as fp:
+    for record in records:
+        fp.write(json.dumps(record, ensure_ascii=False) + "\n")
+    fp.flush()
+    os.fsync(fp.fileno())      # 디스크까지 내려간 걸 확인하고
+os.replace(tmp, path)          # 같은 파일시스템 안에서는 이 교체가 원자적
+```
+
+**직접 확인하기** — `os.replace` 를 잠시 가로채 어떤 경로를 거치는지 본다.
+
+```bash
+$ python -c "
+import sys, pathlib, os; sys.path.insert(0, '.')
+from budget_app import storage
+d = pathlib.Path('data'); real = os.replace; seen = []
+storage.os.replace = lambda s, t: (seen.append((pathlib.Path(s).name, pathlib.Path(t).name)), real(s, t))[1]
+storage.TransactionRepository(d).delete('TX-000001')
+print(seen[0][0], '->', seen[0][1])
+print('임시 파일 잔여:', [p.name for p in d.glob('*.tmp')] or '없음')"
+transactions.jsonl.tmp -> transactions.jsonl
+임시 파일 잔여: 없음
+```
+
+쓰는 도중 예외가 나면 임시 파일을 지우고 **원본은 손대지 않는다.** 테스트에서 일부러
+예외를 던져 확인한다 (`test_쓰기가_중간에_실패하면_원본이_그대로_남는다`).
+
+그런데 `os.replace` 가 원자적이라는 건 **"반쯤 쓰인 파일이 안 남는다"**는 뜻이지
+**"그 사이에 끼어든 변경을 지켜 준다"**는 뜻이 아니다. 그래서 파일 락까지 붙였다 —
+다음 절에서 이어진다.
+
+---
 
 ## 동시에 실행했을 때
 
@@ -883,11 +1056,14 @@ class Transaction:
 python -m unittest discover -s tests -v
 ```
 
-표준 `unittest` 만 쓴다. 43개가 돈다.
+표준 `unittest` 만 쓴다. 49개가 돈다.
 
 입력 검증, 역순 스트리밍(블록 경계 포함), 쓰기 실패 시 원본 보존, CRUD, 검색 조건,
 월별 집계와 예산 초과, 카테고리 삭제 정책, CSV 왕복, 반복 내역 중복 방지,
 한글 열 맞춤, 그리고 CLI 종료 코드까지 본다.
+
+백업·복원 테스트 6개(`BackupRestoreTest`)는 파일명 타임스탬프, 같은 초 충돌,
+복원과 복원 취소까지 본다.
 
 동시 쓰기 테스트 3개(`ConcurrencyTest`)는 **락을 꺼 보면 전부 실패한다.**
 직접 확인하려면 `storage.py` 의 `import fcntl` 을 `fcntl = None` 로 바꾸고 돌려 보면 된다.
