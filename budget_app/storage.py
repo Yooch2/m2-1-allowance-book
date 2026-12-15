@@ -484,6 +484,34 @@ class BudgetStore:
 BACKUP_DIRNAME = "backups"
 
 
+def backup_stamp() -> str:
+    """백업 이름에 쓰는 타임스탬프. 20261215-213116 꼴."""
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def unique_stamp(data_dir: Path) -> str:
+    """아직 안 쓴 백업 이름을 고른다.
+
+    초 단위라 같은 초에 두 번 백업하면 이름이 겹친다. 겹친 채로
+    exist_ok=True 로 덮어쓰면 **되돌릴 백업이 그 자리에서 사라진다.**
+    (restore 가 되돌리기 직전 상태를 백업할 때 실제로 그렇게 됐다.)
+    그래서 이미 있으면 -2, -3 을 붙인다.
+    """
+    base = backup_stamp()
+    backups = data_dir / BACKUP_DIRNAME
+    if not (backups / base).exists():
+        return base
+    serial = 2
+    while (backups / f"{base}-{serial}").exists():
+        serial += 1
+    return f"{base}-{serial}"
+
+
+def strip_stamp(filename: str, stamp: str) -> str:
+    """transactions-20261215-213116.jsonl -> transactions.jsonl (복원용)."""
+    return filename.replace(f"-{stamp}", "", 1)
+
+
 @timed
 @log_call
 def backup_data_dir(data_dir: Path) -> tuple[Path, list[str]]:
@@ -492,20 +520,34 @@ def backup_data_dir(data_dir: Path) -> tuple[Path, list[str]]:
     update/delete 는 파일을 통째로 다시 쓰기 때문에, 잘못 지운 걸 되돌리려면
     그 전 상태가 어딘가 남아 있어야 한다. 그래서 운영 안전장치로 백업을 둔다.
     copy2 를 쓰면 수정 시각까지 따라와서 언제 적 데이터인지 알아보기 쉽다.
-    """
-    sources = sorted(p for p in data_dir.glob("*.jsonl") if p.is_file())
-    if not sources:
-        raise AppError(
-            f"백업할 저장 파일이 없습니다: {data_dir}",
-            "add 명령으로 거래를 먼저 등록하거나 --data-dir 경로를 확인하세요.",
-        )
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    target = data_dir / BACKUP_DIRNAME / stamp
-    target.mkdir(parents=True, exist_ok=True)
-    for source in sources:
-        shutil.copy2(source, target / source.name)
-    return target, [p.name for p in sources]
+    타임스탬프는 **폴더 이름과 파일 이름 양쪽에** 넣는다.
+        data/backups/20261215-213116/transactions-20261215-213116.jsonl
+    폴더에만 넣으면 파일을 다른 데로 옮겼을 때 언제 적 백업인지 알 수 없고,
+    파일에만 넣으면 한 시점의 파일 네 개가 흩어진다. 둘 다 넣으면 폴더째
+    되돌리기도 쉽고, 파일 하나만 떼어 놔도 날짜가 따라다닌다.
+
+    쓰기 중에 복사하면 파일마다 시점이 어긋날 수 있어 락을 잡고 복사한다.
+    """
+    with data_lock(data_dir):
+        sources = sorted(p for p in data_dir.glob("*.jsonl") if p.is_file())
+        if not sources:
+            raise AppError(
+                f"백업할 저장 파일이 없습니다: {data_dir}",
+                "add 명령으로 거래를 먼저 등록하거나 --data-dir 경로를 확인하세요.",
+            )
+
+        stamp = unique_stamp(data_dir)
+        target = data_dir / BACKUP_DIRNAME / stamp
+        # exist_ok=False: 이미 있는 백업을 덮어쓰면 되돌릴 자리가 사라진다
+        target.mkdir(parents=True)
+
+        saved: list[str] = []
+        for source in sources:
+            name = f"{source.stem}-{stamp}{source.suffix}"
+            shutil.copy2(source, target / name)
+            saved.append(name)
+        return target, saved
 
 
 # ------------------------------------------------------------- 반복 내역

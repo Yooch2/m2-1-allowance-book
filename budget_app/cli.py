@@ -507,6 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup = sub.add_parser("backup", help="저장 파일을 타임스탬프 폴더로 백업")
     p_backup.set_defaults(handler=cmd_backup)
 
+
     p_recurring = sub.add_parser("recurring", help="반복 내역(월급·월세) 등록과 적용")
     p_recurring.add_argument(
         "action",
