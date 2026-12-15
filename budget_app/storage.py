@@ -18,11 +18,12 @@ import functools
 import json
 import os
 import shutil
+import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from .decorators import log, log_call, timed
 from .errors import AppError, NotFoundError, ValidationError
@@ -36,6 +37,15 @@ try:
     import fcntl  # Unix 계열에만 있다 (macOS, Linux)
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt  # Windows 에만 있다
+except ImportError:  # pragma: no cover - Unix 계열
+    msvcrt = None  # type: ignore[assignment]
+
+# msvcrt.locking 은 LK_LOCK 으로 1초씩 10번 기다린 뒤 OSError 를 낸다.
+# flock 처럼 "풀릴 때까지" 기다리게 하려면 다시 걸어야 해서, 상한을 둔다.
+LOCK_WAIT_SECONDS = 120
 
 
 # ------------------------------------------------------------- 동시 실행 보호
@@ -58,17 +68,47 @@ def data_lock(data_dir: Path) -> Iterator[None]:
     data_dir.mkdir(parents=True, exist_ok=True)
     lock_path = data_dir / LOCK_FILENAME
 
-    if fcntl is None:  # pragma: no cover - Windows
+    if fcntl is None and msvcrt is None:  # pragma: no cover - 둘 다 없는 환경
         log.warning("이 환경에서는 파일 락을 쓸 수 없습니다. 한 번에 하나씩 실행하세요.")
         yield
         return
 
     with lock_path.open("w") as fp:
-        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)  # 먼저 잡은 쪽이 끝날 때까지 기다린다
+        _acquire(fp)
         try:
             yield
         finally:
-            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            _release(fp)
+
+
+def _acquire(fp: IO[str]) -> None:
+    """플랫폼에 맞는 방법으로 배타 락을 잡는다. 풀릴 때까지 기다린다."""
+    if fcntl is not None:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)  # 먼저 잡은 쪽이 끝날 때까지 기다린다
+        return
+
+    # Windows: 바이트 1개에 배타 락을 건다. LK_LOCK 이 10초 만에 포기하므로
+    # 상한까지 다시 건다. 끝내 못 잡으면 조용히 넘기지 않고 알린다.
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            msvcrt.locking(fp.fileno(), msvcrt.LK_LOCK, 1)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise AppError(
+                    f"다른 프로세스가 저장 폴더를 {LOCK_WAIT_SECONDS}초 넘게 쓰고 있습니다.",
+                    "실행 중인 다른 창을 닫고 다시 시도하세요.",
+                ) from None
+
+
+def _release(fp: IO[str]) -> None:
+    """잡았던 락을 푼다."""
+    if fcntl is not None:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        return
+    fp.seek(0)
+    msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def with_data_lock(func: Callable[..., Any]) -> Callable[..., Any]:
