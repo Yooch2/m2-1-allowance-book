@@ -670,7 +670,8 @@ id 도 겹쳤다. `next_id()` 로 번호를 읽고 그 번호로 쓰기까지 �
 
 ### 어떻게 막았나
 
-쓰기 작업 전체를 **저장 폴더 락(`data/.lock`)으로 줄 세운다.** `fcntl.flock` 을 쓴다.
+쓰기 작업 전체를 **저장 폴더 락(`data/.lock`)으로 줄 세운다.**
+Unix 계열에서는 `fcntl.flock`, Windows 에서는 `msvcrt.locking` 을 쓴다.
 
 ```python
 # storage.py — 쓰기 메서드에 붙인다
@@ -713,8 +714,12 @@ def delete(self, tx_id: str) -> None: ...
 
 ### 한계
 
-- **Windows 에는 `fcntl` 이 없다.** 그 환경에서는 락 없이 돌아가고, 경고를 남긴다.
-  막으려면 `msvcrt.locking` 으로 갈라 써야 하는데, 쓸 환경이 macOS·Linux 라 넣지 않았다
+- **Windows 는 `msvcrt.locking` 으로 갈라 쓴다.** `fcntl` 과 달리 `LK_LOCK` 이
+  10초 만에 포기하기 때문에, 풀릴 때까지 다시 걸되 `LOCK_WAIT_SECONDS`(120초) 상한을 뒀다.
+  상한을 넘기면 조용히 넘어가지 않고 `AppError` 로 알린다.
+  **실기 검증은 못 했다** — 손에 있는 환경이 macOS 뿐이라, 호출 경로만
+  가짜 `msvcrt` 로 테스트에 고정해 뒀다(`WindowsLockTest`)
+- **둘 다 없는 환경에서는** 예전처럼 락 없이 돌아가고 경고를 남긴다
 - **네트워크 드라이브(NFS 등)에서는 `flock` 이 제대로 안 걸릴 수 있다.** 저장 폴더는
   로컬 디스크를 쓰는 걸 전제로 한다
 - **같은 거래를 둘이 고치면 나중 쪽이 이긴다.** 누가 먼저 고쳤는지 알려 주려면
@@ -1056,7 +1061,7 @@ class Transaction:
 python -m unittest discover -s tests -v
 ```
 
-표준 `unittest` 만 쓴다. 49개가 돈다.
+표준 `unittest` 만 쓴다. 53개가 돈다.
 
 입력 검증, 역순 스트리밍(블록 경계 포함), 쓰기 실패 시 원본 보존, CRUD, 검색 조건,
 월별 집계와 예산 초과, 카테고리 삭제 정책, CSV 왕복, 반복 내역 중복 방지,
@@ -1067,6 +1072,10 @@ python -m unittest discover -s tests -v
 
 동시 쓰기 테스트 3개(`ConcurrencyTest`)는 **락을 꺼 보면 전부 실패한다.**
 직접 확인하려면 `storage.py` 의 `import fcntl` 을 `fcntl = None` 로 바꾸고 돌려 보면 된다.
+
+Windows 락 테스트 4개(`WindowsLockTest`)는 `fcntl` 을 `None` 으로 두고 가짜 `msvcrt` 를
+끼워, 락을 잡고 푸는 순서·재시도·상한 초과·수단이 없을 때를 본다. 이쪽도
+`_acquire()` 의 `msvcrt.locking` 호출을 빼면 **3개가 실패한다.**
 
 ```bash
 python -m unittest tests.test_budget_app.ConcurrencyTest -v

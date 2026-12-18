@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from budget_app import cli, models, storage  # noqa: E402
-from budget_app.errors import NotFoundError, ValidationError  # noqa: E402
+from budget_app.errors import AppError, NotFoundError, ValidationError  # noqa: E402
 from budget_app.formatting import display_width, pad, render_transactions  # noqa: E402
 from budget_app.models import Transaction  # noqa: E402
 from budget_app.services import SearchFilter, TransactionService  # noqa: E402
@@ -527,6 +527,80 @@ class CliTest(AppTestCase):
             code = cli.main(["--data-dir", str(other), "list"])
         self.assertEqual(code, 0)
         self.assertTrue((other / "transactions.jsonl").exists())
+
+
+class _FakeMsvcrt:
+    """Windows 의 msvcrt 를 흉내 내는 가짜. 호출 순서만 기록한다.
+
+    macOS/Linux 에는 msvcrt 가 아예 없어서 Windows 분기를 실행해 볼 수 없다.
+    실기 검증은 못 하더라도 "어느 함수를 어떤 인자로 부르는가"는 여기서 고정한다.
+    """
+
+    LK_LOCK = 1
+    LK_UNLCK = 0
+
+    def __init__(self, fail_times: int = 0) -> None:
+        self.calls: list[tuple[int, int]] = []
+        self.fail_times = fail_times
+
+    def locking(self, fd: int, mode: int, nbytes: int) -> None:
+        self.calls.append((mode, nbytes))
+        if mode == self.LK_LOCK and self.fail_times > 0:
+            self.fail_times -= 1
+            raise OSError("Permission denied")
+
+
+class WindowsLockTest(unittest.TestCase):
+    """fcntl 이 없는 환경(Windows)에서도 쓰기가 직렬화되는지."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp()
+        self.dir = Path(self.tmp) / "data"
+        self._fcntl = storage.fcntl
+        self._msvcrt = storage.msvcrt
+
+    def tearDown(self) -> None:
+        storage.fcntl = self._fcntl
+        storage.msvcrt = self._msvcrt
+
+    def test_fcntl_이_없으면_msvcrt_로_락을_잡는다(self) -> None:
+        fake = _FakeMsvcrt()
+        storage.fcntl = None
+        storage.msvcrt = fake
+        with storage.data_lock(self.dir):
+            pass
+        modes = [mode for mode, _ in fake.calls]
+        self.assertEqual(modes, [fake.LK_LOCK, fake.LK_UNLCK])
+
+    def test_락이_잡힐_때까지_다시_시도한다(self) -> None:
+        fake = _FakeMsvcrt(fail_times=2)   # 두 번 실패하고 세 번째에 성공
+        storage.fcntl = None
+        storage.msvcrt = fake
+        with storage.data_lock(self.dir):
+            pass
+        lock_attempts = [m for m, _ in fake.calls if m == fake.LK_LOCK]
+        self.assertEqual(len(lock_attempts), 3)
+
+    def test_끝내_못_잡으면_조용히_넘어가지_않는다(self) -> None:
+        fake = _FakeMsvcrt(fail_times=10**6)   # 계속 실패
+        storage.fcntl = None
+        storage.msvcrt = fake
+        original = storage.LOCK_WAIT_SECONDS
+        storage.LOCK_WAIT_SECONDS = 0           # 상한을 0으로 두어 즉시 포기하게
+        try:
+            with self.assertRaises(AppError):
+                with storage.data_lock(self.dir):
+                    pass
+        finally:
+            storage.LOCK_WAIT_SECONDS = original
+
+    def test_락_수단이_하나도_없으면_경고만_하고_통과한다(self) -> None:
+        storage.fcntl = None
+        storage.msvcrt = None
+        reached = False
+        with storage.data_lock(self.dir):
+            reached = True
+        self.assertTrue(reached, "락이 없어도 작업 자체는 진행되어야 한다")
 
 
 if __name__ == "__main__":
